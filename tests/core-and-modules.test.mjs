@@ -2800,6 +2800,243 @@ test("24. Quota refresh scheduling, authoritative bucket preservation & UI refre
   assert.ok(composerSrc.includes("refreshingQuotas"));
 });
 
+test("25. Native G+C batch quota warmup: timer detection, model planning, LS lifecycle & cleanup", async () => {
+  const nowMs = Date.parse("2026-12-06T12:00:00Z");
+
+  // 25A: 100% idle Gemini rolling preview (updatedAt + 5h) vs locked-in (<1 or <4h57m)
+  const rollingResetIso = new Date(nowMs + 5 * 3600 * 1000).toISOString();
+  const lockedResetIso = new Date(nowMs + 4 * 3600 * 1000).toISOString();
+  assert.equal(
+    mod.isFiveHourTimerAlreadyStarted({
+      remainingFraction: 1,
+      percentage: 100,
+      resetTime: rollingResetIso,
+      referenceMs: nowMs,
+      nowMs
+    }),
+    false
+  );
+  // 10 minutes after caching rolling preview, referenceMs (= quotaUpdatedAt) prevents false "started"
+  assert.equal(
+    mod.isFiveHourTimerAlreadyStarted({
+      remainingFraction: 1,
+      percentage: 100,
+      resetTime: rollingResetIso,
+      referenceMs: nowMs,
+      nowMs: nowMs + 10 * 60_000
+    }),
+    false
+  );
+  assert.equal(
+    mod.isFiveHourTimerAlreadyStarted({
+      remainingFraction: 0.9918,
+      percentage: 99,
+      resetTime: rollingResetIso,
+      referenceMs: nowMs,
+      nowMs
+    }),
+    true
+  );
+  assert.equal(
+    mod.isFiveHourTimerAlreadyStarted({
+      remainingFraction: 1,
+      percentage: 100,
+      resetTime: lockedResetIso,
+      referenceMs: nowMs,
+      nowMs
+    }),
+    true
+  );
+
+  // 25B: getAccountWarmupStatus across idle Paid PRO, G-ticking/C-idle Paid PRO, and G-ticking PRO Trial
+  const idlePaidPro = {
+    tier: "PRO",
+    isDisabled: false,
+    isForbidden: false,
+    quotaUpdatedAt: nowMs,
+    models: [],
+    quotaGroups: [
+      {
+        key: "gemini",
+        displayName: "Gemini",
+        fiveHourPercent: 100,
+        fiveHourResetTime: rollingResetIso,
+        buckets: [{ bucketId: "gemini-5h", window: "5h", remainingFraction: 1, percentage: 100, resetTime: rollingResetIso }]
+      },
+      {
+        key: "claude",
+        displayName: "Claude",
+        fiveHourPercent: 100,
+        buckets: [{ bucketId: "3p-5h", window: "5h", remainingFraction: 1, percentage: 100 }]
+      }
+    ]
+  };
+  const stIdle = mod.getAccountWarmupStatus(idlePaidPro, nowMs);
+  assert.equal(stIdle.needsGemini, true);
+  assert.equal(stIdle.claudeSupported, true);
+  assert.equal(stIdle.needsClaude, true);
+  assert.equal(stIdle.needsAny, true);
+
+  const partialPaidPro = {
+    ...idlePaidPro,
+    quotaGroups: [
+      {
+        key: "gemini",
+        displayName: "Gemini",
+        fiveHourPercent: 99,
+        fiveHourResetTime: rollingResetIso,
+        buckets: [{ bucketId: "gemini-5h", window: "5h", remainingFraction: 0.9918, percentage: 99, resetTime: rollingResetIso }]
+      },
+      idlePaidPro.quotaGroups[1]
+    ]
+  };
+  const stPartial = mod.getAccountWarmupStatus(partialPaidPro, nowMs);
+  assert.equal(stPartial.needsGemini, false);
+  assert.equal(stPartial.needsClaude, true);
+  assert.equal(mod.accountNeedsQuotaWarmup(partialPaidPro, "gemini", nowMs), false);
+  assert.equal(mod.accountNeedsQuotaWarmup(partialPaidPro, "claude", nowMs), true);
+
+  const activeTrial = {
+    tier: "PRO · Trial",
+    isDisabled: false,
+    isForbidden: false,
+    quotaUpdatedAt: nowMs,
+    models: [],
+    quotaGroups: [partialPaidPro.quotaGroups[0]]
+  };
+  const stTrial = mod.getAccountWarmupStatus(activeTrial, nowMs);
+  assert.equal(stTrial.claudeSupported, false);
+  assert.equal(stTrial.needsGemini, false);
+  assert.equal(stTrial.needsClaude, false);
+  assert.equal(stTrial.needsAny, false);
+
+  // 25C: planAccountWarmupModels picks lightest Gemini (Hydrogen) + Claude (Sonnet) and skips disabled
+  const liveConfigs = [
+    { label: "Gemini 4 Neon (High)", modelOrAlias: { model: "MODEL_NEON" }, quotaInfo: { remainingFraction: 1, resetTime: rollingResetIso } },
+    { label: "Gemini 4 Carbon (High)", modelOrAlias: { model: "MODEL_CARBON" }, quotaInfo: { remainingFraction: 1, resetTime: rollingResetIso } },
+    { label: "Gemini 4 Hydrogen", modelOrAlias: { model: "MODEL_HYDROGEN" }, quotaInfo: { remainingFraction: 1, resetTime: rollingResetIso } },
+    { label: "Claude Opus 5.5 (High)", modelOrAlias: { model: "MODEL_OPUS" }, quotaInfo: { remainingFraction: 1 } },
+    { label: "Claude Sonnet 5.5", modelOrAlias: { model: "MODEL_SONNET" }, quotaInfo: { remainingFraction: 1 } },
+    { label: "Claude Sonnet Disabled", disabled: true, modelOrAlias: { model: "MODEL_DISABLED" } }
+  ];
+  const planBoth = mod.planAccountWarmupModels({
+    clientModelConfigs: liveConfigs,
+    storedAccount: idlePaidPro,
+    mode: "gc",
+    nowMs
+  });
+  assert.deepEqual(
+    planBoth.targets.map((t) => ({ bucket: t.bucket, modelEnum: t.modelEnum })),
+    [
+      { bucket: "gemini", modelEnum: "MODEL_HYDROGEN" },
+      { bucket: "claude", modelEnum: "MODEL_SONNET" }
+    ]
+  );
+
+  // 25D: SessionService.warmupCurrentAccountViaNativeCascade runs pure IDE LS lifecycle & always cleans up temporary cascades
+  const rpcCalls = [];
+  const startedCascades = [];
+  const deletedCascades = [];
+  let shouldThrowOnSecondSend = false;
+
+  const mockLsClient = {
+    discoverAllIdeEndpoints: async () => [
+      { pid: 8888, port: 49999, protocol: "http", csrfToken: "tok", persistentMode: true, isExtensionHostLs: true, commandLine: "agy.exe --hub" }
+    ],
+    callJsonRpc: async (method, body) => {
+      rpcCalls.push({ method, body });
+      if (method === "GetUserStatus") {
+        return {
+          userStatus: {
+            email: "warmup@example.com",
+            cascadeModelConfigData: { clientModelConfigs: liveConfigs }
+          }
+        };
+      }
+      if (method === "StartCascade") {
+        startedCascades.push(body.cascadeId);
+        return { cascadeId: body.cascadeId };
+      }
+      if (method === "SendUserCascadeMessage") {
+        if (shouldThrowOnSecondSend && body.cascadeConfig?.plannerConfig?.planModel === "MODEL_SONNET") {
+          throw new Error("simulated_claude_send_failure");
+        }
+        return {};
+      }
+      if (method === "GetCascadeTrajectorySteps") {
+        return {
+          steps: [
+            { userInput: { userResponse: "Reply with 1 only." }, status: "DONE" },
+            { plannerResponse: { response: "1" }, status: "DONE" }
+          ]
+        };
+      }
+      if (method === "DeleteCascadeTrajectory") {
+        deletedCascades.push(body.cascadeId);
+        return {};
+      }
+      return {};
+    }
+  };
+
+  const warmupPaths = mod.resolveOnlyToolsPaths(path.join(testTmpRoot, "home-warmup"));
+  const sessionSvc = new mod.SessionService(
+    warmupPaths,
+    mockLsClient,
+    { isAvailable: () => false },
+    createSilentOutput()
+  );
+
+  const warmResult = await sessionSvc.warmupCurrentAccountViaNativeCascade({
+    expectedEmail: "warmup@example.com",
+    storedAccount: idlePaidPro,
+    mode: "gc",
+    workspaceUris: ["file:///d:/repo"],
+    pollIntervalMs: 5,
+    stepTimeoutMs: 1000,
+    nowMs
+  });
+  assert.deepEqual(warmResult.triggeredBuckets, ["gemini", "claude"]);
+  assert.equal(startedCascades.length, 2);
+  assert.deepEqual(deletedCascades, startedCascades);
+  const sendCalls = rpcCalls.filter((c) => c.method === "SendUserCascadeMessage");
+  assert.equal(sendCalls.length, 2);
+  assert.equal(sendCalls[0].body.clientType, "CHAT_CLIENT_REQUEST_STREAM_CLIENT_TYPE_IDE");
+  assert.equal(sendCalls[0].body.cascadeConfig.plannerConfig.planModel, "MODEL_HYDROGEN");
+  assert.equal(sendCalls[1].body.cascadeConfig.plannerConfig.planModel, "MODEL_SONNET");
+
+  // Cleanup still runs when an error occurs mid-flight
+  startedCascades.length = 0;
+  deletedCascades.length = 0;
+  shouldThrowOnSecondSend = true;
+  await assert.rejects(
+    () =>
+      sessionSvc.warmupCurrentAccountViaNativeCascade({
+        expectedEmail: "warmup@example.com",
+        storedAccount: idlePaidPro,
+        mode: "gc",
+        pollIntervalMs: 5,
+        stepTimeoutMs: 1000,
+        nowMs
+      }),
+    /simulated_claude_send_failure/
+  );
+  assert.equal(startedCascades.length, 2);
+  assert.deepEqual(deletedCascades, startedCascades);
+
+  // 25E: UI & extension wiring assertions (strictly zero innerHTML)
+  const sidebarSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/webview/sidebarApp.ts"), "utf8");
+  assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(sidebarSrc), false);
+  assert.ok(sidebarSrc.includes("acc-select-chk"));
+  assert.ok(sidebarSrc.includes("start-batch-warmup"));
+  assert.ok(sidebarSrc.includes("prompt-batch-warmup"));
+  assert.ok(sidebarSrc.includes("cancel-batch-warmup"));
+
+  const extSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/extension.ts"), "utf8");
+  assert.ok(extSrc.includes("runBatchAccountWarmup"));
+  assert.ok(extSrc.includes("warmupCurrentAccountViaNativeCascade"));
+});
+
 test.after(() => {
   fs.rmSync(testTmpRoot, { recursive: true, force: true });
 });

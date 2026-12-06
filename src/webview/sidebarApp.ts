@@ -65,6 +65,7 @@ const inlineDashboardState: DashboardRendererState = createDefaultDashboardState
 
 let pendingRefreshAll = false;
 const pendingRefreshAccountIds = new Set<string>();
+const selectedWarmupIds = new Set<string>();
 let wasRefreshingAll = false;
 let justRefreshedAllUntil = 0;
 let refreshFeedbackTimer: number | undefined;
@@ -338,6 +339,66 @@ function createRefreshSvg(className = "refresh-ico"): SVGSVGElement {
       svgEl("polyline", { points: "21 3 21 9 15 9" })
     ]
   );
+}
+
+function createBoltSvg(className = "bolt-ico"): SVGSVGElement {
+  return svgEl(
+    "svg",
+    {
+      width: 12,
+      height: 12,
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": 2.1,
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      class: className,
+      "aria-hidden": "true"
+    },
+    [svgEl("polygon", { points: "13 2 3 14 12 14 11 22 21 10 12 10 13 2" })]
+  );
+}
+
+const FIVE_HOUR_LOCKED_MAX_REMAINING_MS = (5 * 3600 - 900) * 1000;
+
+function isClientTimerStarted(
+  grp: QuotaGroupSummary | undefined,
+  refUpdatedAtMs: number | undefined,
+  nowMs: number
+): boolean {
+  if (!grp) return false;
+  const bucket5h = grp.buckets?.find((b) => b.window === "5h");
+  const frac = bucket5h?.remainingFraction;
+  const pct = grp.fiveHourPercent;
+  const iso = bucket5h?.resetTime ?? grp.fiveHourResetTime;
+  const resetMs = iso ? Date.parse(iso) : NaN;
+  if (!Number.isFinite(resetMs) || resetMs <= nowMs) return false;
+  if (typeof frac === "number" && Number.isFinite(frac) && frac < 1) return true;
+  if (typeof pct === "number" && Number.isFinite(pct) && pct < 100) return true;
+  const baselineMs =
+    refUpdatedAtMs && Number.isFinite(refUpdatedAtMs) && refUpdatedAtMs > 0
+      ? Math.min(nowMs, refUpdatedAtMs)
+      : nowMs;
+  return resetMs - baselineMs <= FIVE_HOUR_LOCKED_MAX_REMAINING_MS;
+}
+
+function clientAccountNeedsWarmup(acc: StoredAccountRecord): boolean {
+  if (acc.isDisabled || acc.isForbidden) return false;
+  const nowMs = Date.now();
+  const tier = resolveDisplayTier(acc);
+  const gGrp = acc.quotaGroups.find((g) => g.key === "gemini");
+  if (!isClientTimerStarted(gGrp, acc.quotaUpdatedAt, nowMs)) return true;
+  const claudeSupported =
+    tier !== "FREE" &&
+    tier !== "PRO_TRIAL" &&
+    (acc.quotaGroups.some((g) => g.key === "claude") ||
+      acc.models.some((m) => m.groupKey === "claude") ||
+      tier === "PRO" ||
+      tier === "ULTRA");
+  if (!claudeSupported) return false;
+  const cGrp = acc.quotaGroups.find((g) => g.key === "claude");
+  return !isClientTimerStarted(cGrp, acc.quotaUpdatedAt, nowMs);
 }
 
 function formatRelativeUpdated(tsMs: number | undefined, isZh: boolean): string {
@@ -803,6 +864,59 @@ function renderAccountsTab(container: HTMLElement, s: SidebarViewState, isZh: bo
     container.appendChild(strip);
   }
 
+  // Prune stale selections against enabled non-forbidden accounts
+  const validWarmupIds = new Set(
+    s.accounts.filter((a) => !a.isDisabled && !a.isForbidden).map((a) => a.id)
+  );
+  for (const id of Array.from(selectedWarmupIds)) {
+    if (!validWarmupIds.has(id)) {
+      selectedWarmupIds.delete(id);
+    }
+  }
+
+  const warmup = s.warmupProgress;
+  const isWarmupRunning = Boolean(warmup?.running);
+  if (warmup?.running) {
+    const progCard = el("div", { className: "warmup-progress-card" });
+    const head = el("div", { className: "warmup-progress-head" });
+    const left = el("div", { className: "warmup-progress-left" }, [
+      createRefreshSvg("refresh-ico") as unknown as HTMLElement,
+      el("span", {
+        className: "warmup-step-text",
+        text: warmup.stepLabel,
+        title: warmup.stepLabel
+      })
+    ]);
+    const stopBtn = el("button", {
+      className: "btn btn-sm danger",
+      text: warmup.cancelling
+        ? isZh
+          ? "停止中…"
+          : "Stopping..."
+        : isZh
+          ? "停止"
+          : "Stop"
+    });
+    stopBtn.type = "button";
+    stopBtn.disabled = Boolean(warmup.cancelling);
+    stopBtn.addEventListener("click", () =>
+      vscodeApi.postMessage({ type: "cancel-batch-warmup" })
+    );
+    head.append(left, stopBtn);
+
+    const rail = el("div", { className: "warmup-rail" });
+    const fill = el("div", { className: "warmup-fill" });
+    const pct =
+      warmup.total > 0
+        ? Math.max(4, Math.min(100, Math.round((warmup.completed / warmup.total) * 100)))
+        : 8;
+    fill.style.width = `${pct}%`;
+    rail.appendChild(fill);
+
+    progCard.append(head, rail);
+    container.appendChild(progCard);
+  }
+
   // Toolbar
   const toolbar = el("div", { className: "toolbar" });
   const topRow = el("div", { className: "toolbar-top" });
@@ -884,7 +998,70 @@ function renderAccountsTab(container: HTMLElement, s: SidebarViewState, isZh: bo
     vscodeApi.postMessage({ type: "refresh-all-quotas" });
   });
 
-  topRow.append(searchWrap, addBtn, importBtn, refreshAllBtn);
+  const selCount = selectedWarmupIds.size;
+  const warmupBtn = el("button", {
+    className: isWarmupRunning
+      ? "btn danger"
+      : selCount > 0
+        ? "btn primary-soft"
+        : "btn",
+    title: isWarmupRunning
+      ? isZh
+        ? "停止批量唤醒并切回原账号"
+        : "Stop batch warmup"
+      : selCount > 0
+        ? isZh
+          ? `立即对已勾选的 ${selCount} 个账号执行 G+C 原生唤醒计时（完成后自动切回原账号）`
+          : `Warm up ${selCount} selected account(s) via native client`
+        : isZh
+          ? "选择账号逐个发一句原生对话唤醒 G+C 配额计时（也可先勾选下方卡片后直发）"
+          : "Pick accounts to start G+C 5H timers via native client"
+  });
+  warmupBtn.type = "button";
+  if (isWarmupRunning) {
+    warmupBtn.disabled = Boolean(warmup?.cancelling);
+    warmupBtn.appendChild(
+      el("span", {
+        text: warmup?.cancelling
+          ? isZh
+            ? "停止中…"
+            : "Stopping..."
+          : isZh
+            ? "停止"
+            : "Stop"
+      })
+    );
+    warmupBtn.addEventListener("click", () =>
+      vscodeApi.postMessage({ type: "cancel-batch-warmup" })
+    );
+  } else {
+    warmupBtn.append(
+      createBoltSvg("bolt-ico") as unknown as HTMLElement,
+      el("span", {
+        text:
+          selCount > 0
+            ? isZh
+              ? `唤醒 (${selCount})`
+              : `Warm (${selCount})`
+            : isZh
+              ? "唤醒"
+              : "Warmup"
+      })
+    );
+    warmupBtn.addEventListener("click", () => {
+      if (selectedWarmupIds.size > 0) {
+        vscodeApi.postMessage({
+          type: "start-batch-warmup",
+          accountIds: Array.from(selectedWarmupIds),
+          mode: "gc"
+        });
+      } else {
+        vscodeApi.postMessage({ type: "prompt-batch-warmup", mode: "gc" });
+      }
+    });
+  }
+
+  topRow.append(searchWrap, addBtn, importBtn, warmupBtn, refreshAllBtn);
   toolbar.appendChild(topRow);
 
   // Search filter applied before counting tier filter pills
@@ -1031,6 +1208,44 @@ function renderAccountsTab(container: HTMLElement, s: SidebarViewState, isZh: bo
     return;
   }
 
+  if (selectedWarmupIds.size > 0 && !isWarmupRunning) {
+    const selStrip = el("div", { className: "sel-strip" });
+    selStrip.appendChild(
+      el("span", {
+        className: "sel-strip-text",
+        text: isZh
+          ? `已勾选 ${selectedWarmupIds.size} 个 · 点「唤醒」直接发起 G+C 原生计时`
+          : `${selectedWarmupIds.size} selected · Click Warm to start G+C timers`
+      })
+    );
+    const selActs = el("div", { className: "sel-strip-actions" });
+    const pickIdleBtn = el("button", {
+      className: "btn btn-sm",
+      text: isZh ? "全选未计时" : "Select Idle"
+    });
+    pickIdleBtn.type = "button";
+    pickIdleBtn.addEventListener("click", () => {
+      for (const acc of sorted) {
+        if (clientAccountNeedsWarmup(acc)) {
+          selectedWarmupIds.add(acc.id);
+        }
+      }
+      render();
+    });
+    const clearSelBtn = el("button", {
+      className: "btn btn-sm",
+      text: isZh ? "清空" : "Clear"
+    });
+    clearSelBtn.type = "button";
+    clearSelBtn.addEventListener("click", () => {
+      selectedWarmupIds.clear();
+      render();
+    });
+    selActs.append(pickIdleBtn, clearSelBtn);
+    selStrip.appendChild(selActs);
+    container.appendChild(selStrip);
+  }
+
   const dragEnabled = accountSort === "default" && s.accounts.length > 1;
   const authDesynced = Boolean(
     s.ideIsolation?.isIde290 &&
@@ -1050,7 +1265,8 @@ function renderAccountsTab(container: HTMLElement, s: SidebarViewState, isZh: bo
         isZh,
         dragEnabled,
         authDesynced,
-        refreshingSet
+        refreshingSet,
+        isWarmupRunning
       )
     );
   }
@@ -1063,7 +1279,8 @@ function renderAccountCard(
   isZh: boolean,
   dragEnabled: boolean,
   authDesynced = false,
-  refreshingIds: ReadonlySet<string> = new Set()
+  refreshingIds: ReadonlySet<string> = new Set(),
+  warmupRunning = false
 ): HTMLElement {
   const isJustSwitched = acc.isCurrent && Date.now() < highlightCurrentUntil;
   const isJustRefreshed = Date.now() < (justRefreshedAccUntil.get(acc.id) ?? 0);
@@ -1137,10 +1354,28 @@ function renderAccountCard(
     }
   }
   leftWrap.appendChild(identity);
+  if (!acc.isDisabled && !acc.isForbidden) {
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.className = "acc-select-chk";
+    chk.checked = selectedWarmupIds.has(acc.id);
+    chk.disabled = warmupRunning;
+    chk.title = isZh
+      ? "勾选后点击上方「唤醒」直接发起 G+C 原生计时"
+      : "Select account for native G+C batch warmup";
+    chk.addEventListener("pointerdown", (e) => e.stopPropagation());
+    chk.addEventListener("click", (e) => e.stopPropagation());
+    chk.addEventListener("change", () => {
+      if (chk.checked) selectedWarmupIds.add(acc.id);
+      else selectedWarmupIds.delete(acc.id);
+      render();
+    });
+    leftWrap.insertBefore(chk, identity);
+  }
 
   const actions = el("div", { className: "acc-actions" });
   const isSwitchingThis = switchingAccountId === acc.id;
-  const anySwitching = Boolean(switchingAccountId);
+  const anySwitching = Boolean(switchingAccountId) || warmupRunning;
 
   if (acc.isCurrent) {
     if (authDesynced) {
@@ -3831,6 +4066,7 @@ window.addEventListener("message", (event) => {
     refreshingAllQuotas?: boolean;
     refreshProgress?: SidebarViewState["refreshProgress"];
     refreshingAccountIds?: string[];
+    warmupProgress?: SidebarViewState["warmupProgress"];
     statusBanner?: SidebarViewState["statusBanner"];
     summary?: DashboardSummary;
     progress?: DashboardLoadProgress;
@@ -3922,6 +4158,8 @@ window.addEventListener("message", (event) => {
         msg.refreshingAccountIds !== undefined
           ? msg.refreshingAccountIds
           : viewState.refreshingAccountIds,
+      warmupProgress:
+        msg.warmupProgress !== undefined ? msg.warmupProgress : viewState.warmupProgress,
       statusBanner:
         msg.statusBanner !== undefined ? msg.statusBanner : viewState.statusBanner
     };
@@ -3941,6 +4179,9 @@ window.addEventListener("message", (event) => {
         }))
       };
     }
+    render();
+  } else if (msg?.type === "warmup-finished") {
+    selectedWarmupIds.clear();
     render();
   } else if (msg?.type === "dashboard-loading") {
     inlineDashboardProgress = msg.progress || { scanned: 0, total: 0, done: false };

@@ -41,17 +41,24 @@ import {
 } from "./modules/dashboard/dashboardPanel";
 import { DashboardService } from "./modules/dashboard/dashboardService";
 import { RulesManager } from "./modules/rules/rulesManager";
-import { isSessionInWorkspaces, SessionScope, SessionService } from "./modules/sessions/sessionService";
+import {
+  getAccountWarmupStatus,
+  isSessionInWorkspaces,
+  SessionScope,
+  SessionService
+} from "./modules/sessions/sessionService";
 import { StatusBarController } from "./modules/telemetry/statusBarController";
 import { WorkbenchPatchService } from "./modules/workbenchPatch/patchService";
 import {
   AppLocale,
   AutoSwitchQuotaGroup,
+  BatchWarmupProgress,
   ComposerSwitchProgress,
   ConfiguredLocale,
   ConversationMetricsSnapshot,
   DashboardTimeRange,
   SidebarViewState,
+  WarmupBucketMode,
   WorkbenchPatchConfig
 } from "./types";
 
@@ -161,6 +168,8 @@ class OnlyToolsController implements vscode.Disposable {
   private refreshAllPromise: Promise<void> | null = null;
   private lastQuotaRefreshAt = 0;
   private lastPostTurnQuotaRefreshAt = 0;
+  private warmupProgress: BatchWarmupProgress | null = null;
+  private warmupCancelRequested = false;
   private composerSwitchProgress: ComposerSwitchProgress | null = null;
   private switchProgressClearTimer: NodeJS.Timeout | undefined;
   private statusBanner: SidebarViewState["statusBanner"];
@@ -555,6 +564,7 @@ class OnlyToolsController implements vscode.Disposable {
       refreshingAllQuotas: this.refreshingAllQuotas,
       refreshProgress: this.quotaRefreshProgress,
       refreshingAccountIds: refreshingIds,
+      warmupProgress: this.warmupProgress,
       statusBanner: this.statusBanner
     });
 
@@ -770,6 +780,7 @@ class OnlyToolsController implements vscode.Disposable {
       refreshingAccountIds: Array.from(this.refreshingAccountIds),
       backgroundRefreshEnabled: cfg.backgroundRefreshEnabled,
       backgroundRefreshIntervalMinutes: cfg.backgroundRefreshIntervalMinutes,
+      warmupProgress: this.warmupProgress,
       autoSwitchEnabled: cfg.autoSwitchEnabled,
       autoSwitchThresholdPercent: cfg.autoSwitchThresholdPercent,
       autoSwitchQuotaGroup: cfg.autoSwitchQuotaGroup,
@@ -1068,6 +1079,7 @@ class OnlyToolsController implements vscode.Disposable {
     if (
       !cfg.backgroundRefreshEnabled ||
       this.refreshingAllQuotas ||
+      this.warmupProgress?.running ||
       this.hotSwitchService.isSwitching() ||
       this.agyIsolation.isSwitching() ||
       this.switchingAccountId
@@ -1096,6 +1108,9 @@ class OnlyToolsController implements vscode.Disposable {
   }): Promise<void> {
     const trigger = opts?.trigger ?? "manual";
     const isZh = this.isZh();
+    if (trigger === "background" && this.warmupProgress?.running) {
+      return;
+    }
     if (this.refreshAllPromise) {
       if (trigger === "manual") {
         const done = this.quotaRefreshProgress?.completed ?? 0;
@@ -1760,6 +1775,363 @@ class OnlyToolsController implements vscode.Disposable {
     await this.handleHotSwitch(targetId);
   }
 
+  private async switchToAccountSilentForWarmup(accountId: string): Promise<{
+    switched: boolean;
+    email: string;
+    error?: string;
+  }> {
+    const acc = this.accountStore.getAccountById(accountId);
+    if (!acc) {
+      throw new Error("warmup_account_not_found");
+    }
+    const isZh = this.isZh();
+    const isoStatus = await this.agyIsolation.getStatus().catch(() => null);
+    if (isoStatus?.isIde290) {
+      if (!isoStatus.configEnabled) {
+        throw new Error(
+          isZh
+            ? "请先开启 IDE 2.9.0 独立账号隔离后再执行批量唤醒，以免影响 Antigravity 2.0 桌面端。"
+            : "Enable IDE 2.9.0 account isolation before batch warmup."
+        );
+      }
+      if (isoStatus.mode !== "isolated-active") {
+        throw new Error(
+          isZh
+            ? "独立隔离配置尚未生效，请先重载一次 IDE 窗口后再执行批量唤醒。"
+            : "Reload IDE window once to activate isolation before batch warmup."
+        );
+      }
+      if (this.accountStore.getCurrentAccountId() === accountId && !isoStatus.authMissing) {
+        const cliAuth = await this.agyIsolation.readActiveCliLogAuth().catch(() => ({ email: null }));
+        if (cliAuth.email && cliAuth.email.trim().toLowerCase() === acc.email.trim().toLowerCase()) {
+          return { switched: true, email: acc.email };
+        }
+      }
+      const res = await this.agyIsolation.switchAccountIsolated(accountId);
+      return {
+        switched: res.method === "in-place-sync" || res.method === "hub-restart",
+        email: res.email
+      };
+    }
+
+    if (this.accountStore.getCurrentAccountId() === accountId) {
+      return { switched: true, email: acc.email };
+    }
+    const res = await this.hotSwitchService.hotSwitchAccount(accountId);
+    return { switched: res.switched, email: res.email, error: res.error };
+  }
+
+  private async handlePromptBatchWarmup(mode: WarmupBucketMode = "gc"): Promise<void> {
+    const isZh = this.isZh();
+    if (this.warmupProgress?.running) {
+      this.setBanner(
+        "info",
+        isZh ? "批量唤醒正在进行中，请等待完成或点击停止。" : "Batch warmup is already running."
+      );
+      return;
+    }
+
+    const candidates = this.accountStore
+      .getAccounts()
+      .filter((a) => !a.isDisabled && !a.isForbidden);
+    if (candidates.length === 0) {
+      this.setBanner(
+        "info",
+        isZh ? "暂无可用于唤醒的启用账号。" : "No enabled accounts available to warm up."
+      );
+      return;
+    }
+
+    const nowMs = Date.now();
+    const picked = await vscode.window.showQuickPick(
+      candidates.map((acc) => {
+        const st = getAccountWarmupStatus(acc, nowMs);
+        const labelPrefix = acc.isCurrent ? (isZh ? "[当前] " : "[Active] ") : "";
+        const customPart = acc.customLabel ? `${acc.customLabel} · ` : "";
+        const gText = st.geminiStarted
+          ? isZh
+            ? "G 已计时"
+            : "G ticking"
+          : isZh
+            ? "G 待唤醒"
+            : "G idle";
+        const cText = !st.claudeSupported
+          ? isZh
+            ? "C 无权限"
+            : "C N/A"
+          : st.claudeStarted
+            ? isZh
+              ? "C 已计时"
+              : "C ticking"
+            : isZh
+              ? "C 待唤醒"
+              : "C idle";
+        return {
+          label: `${labelPrefix}${customPart}${acc.email}`,
+          description: acc.tier || "",
+          detail: `${gText} | ${cText}`,
+          picked: st.needsAny,
+          accountId: acc.id
+        };
+      }),
+      {
+        canPickMany: true,
+        ignoreFocusOut: true,
+        title: isZh
+          ? "批量唤醒配额计时（G + C · 反重力客户端原生通道）"
+          : "Batch Quota Timer Warmup (G + C · Native Client)",
+        placeHolder: isZh
+          ? "已默认勾选满额未计时的账号；将逐个原位切号发一句短对话并自动清理临时会话，最后切回原账号"
+          : "Pre-selected idle 100% accounts; warms up natively via IDE client and restores active account"
+      }
+    );
+
+    if (!picked || picked.length === 0) {
+      return;
+    }
+    await this.runBatchAccountWarmup(
+      picked.map((p) => p.accountId),
+      mode
+    );
+  }
+
+  private async runBatchAccountWarmup(
+    accountIds: string[],
+    mode: WarmupBucketMode = "gc"
+  ): Promise<void> {
+    const isZh = this.isZh();
+    if (this.warmupProgress?.running) {
+      return;
+    }
+    if (this.switchingAccountId) {
+      this.setBanner(
+        "info",
+        isZh ? "正在切换账号中，请稍候再发起批量唤醒。" : "Account switch in progress; please wait."
+      );
+      return;
+    }
+
+    const idSet = new Set(accountIds);
+    const targets = this.accountStore
+      .getAccounts()
+      .filter((a) => idSet.has(a.id) && !a.isDisabled && !a.isForbidden);
+    if (targets.length === 0) {
+      this.setBanner(
+        "info",
+        isZh ? "未选中有效的可用账号。" : "No valid enabled accounts selected."
+      );
+      return;
+    }
+
+    if (this.activeCascadeIds.length > 0) {
+      const continueBtn = isZh ? "继续唤醒" : "Continue";
+      const pick = await vscode.window.showWarningMessage(
+        isZh
+          ? "检测到当前 IDE 有正在生成的对话任务，批量切号唤醒可能中断当前回复。确定继续吗？"
+          : "An active conversation appears to be running in IDE. Switching accounts for batch warmup may interrupt it. Continue?",
+        { modal: true },
+        continueBtn
+      );
+      if (pick !== continueBtn) {
+        return;
+      }
+    }
+
+    const lsEp = await this.lsClient.getPreferredEndpoint(true).catch(() => null);
+    if (!lsEp) {
+      const msg = isZh
+        ? "未检测到运行中的 Antigravity IDE 后台服务，无法通过客户端原生通道发送对话。"
+        : "Antigravity IDE Language Server is offline; cannot send native warmup turns.";
+      this.setBanner("error", msg);
+      void vscode.window.showErrorMessage(msg);
+      return;
+    }
+
+    const originAccountId = this.accountStore.getCurrentAccountId();
+    const workspaceUris = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.toString());
+
+    this.warmupCancelRequested = false;
+    this.warmupProgress = {
+      running: true,
+      completed: 0,
+      total: targets.length,
+      stepLabel: isZh
+        ? `准备唤醒 ${targets.length} 个账号（G+C 原生通道）…`
+        : `Preparing batch warmup for ${targets.length} accounts...`,
+      succeeded: 0,
+      skipped: 0,
+      failed: 0
+    };
+    this.pushQuotaRefreshUiPatch();
+
+    let completed = 0;
+    let succeeded = 0;
+    let skipped = 0;
+    let failed = 0;
+    const errors: string[] = [];
+
+    const updateProgress = (patch: Partial<BatchWarmupProgress>) => {
+      if (!this.warmupProgress) return;
+      this.warmupProgress = {
+        ...this.warmupProgress,
+        ...patch,
+        completed,
+        succeeded,
+        skipped,
+        failed
+      };
+      this.pushQuotaRefreshUiPatch();
+    };
+
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        if (this.warmupCancelRequested) break;
+        const acc = targets[i];
+        const prefix = isZh
+          ? `正在唤醒 (${i + 1}/${targets.length}) ${acc.email}`
+          : `Warming (${i + 1}/${targets.length}) ${acc.email}`;
+
+        const cacheFresh =
+          Boolean(acc.quotaUpdatedAt) && Date.now() - (acc.quotaUpdatedAt ?? 0) < 180_000;
+        const preStatus = getAccountWarmupStatus(acc, Date.now());
+        if (cacheFresh && !preStatus.needsAny) {
+          skipped++;
+          completed++;
+          updateProgress({
+            currentAccountId: acc.id,
+            currentEmail: acc.email,
+            stepLabel: isZh ? `${prefix} · 已在计时，跳过` : `${prefix} · Already ticking, skipped`
+          });
+          continue;
+        }
+
+        try {
+          this.switchingAccountId = acc.id;
+          updateProgress({
+            currentAccountId: acc.id,
+            currentEmail: acc.email,
+            stepLabel: isZh ? `${prefix} · 正在切换账号…` : `${prefix} · Switching account...`
+          });
+
+          const swRes = await this.switchToAccountSilentForWarmup(acc.id);
+          this.switchingAccountId = null;
+          if (!swRes.switched) {
+            throw new Error(swRes.error || "switch_failed");
+          }
+          if (this.warmupCancelRequested) break;
+
+          updateProgress({
+            stepLabel: isZh
+              ? `${prefix} · 检测模型并准备原生对话…`
+              : `${prefix} · Checking models...`
+          });
+
+          const latestAcc = this.accountStore.getAccountById(acc.id) ?? acc;
+          const warmRes = await this.sessionService.warmupCurrentAccountViaNativeCascade({
+            expectedEmail: acc.email,
+            storedAccount: latestAcc,
+            mode,
+            workspaceUris,
+            shouldCancel: () => this.warmupCancelRequested,
+            onSubStep: (sub) => {
+              updateProgress({ stepLabel: `${prefix} · ${sub}` });
+            }
+          });
+
+          if (warmRes.alreadyTicking || warmRes.triggeredBuckets.length === 0) {
+            skipped++;
+          } else {
+            succeeded++;
+          }
+
+          updateProgress({
+            stepLabel: isZh ? `${prefix} · 刷新配额倒计时…` : `${prefix} · Refreshing quota...`
+          });
+          await this.refreshSingleAccountQuota(acc.id).catch(() => undefined);
+          await this.refreshCurrentAccountLive(acc.email).catch(() => undefined);
+        } catch (err) {
+          this.switchingAccountId = null;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg === "warmup_cancelled" || this.warmupCancelRequested) {
+            break;
+          }
+          failed++;
+          errors.push(`${acc.email}: ${msg}`);
+          this.output.appendLine(`[warmup] Failed for ${acc.email}: ${msg}`);
+        } finally {
+          this.switchingAccountId = null;
+        }
+
+        completed++;
+        updateProgress({});
+
+        if (!this.warmupCancelRequested && i < targets.length - 1) {
+          await new Promise((r) => setTimeout(r, 1_200));
+        }
+      }
+    } finally {
+      this.switchingAccountId = null;
+      const wasCancelled = this.warmupCancelRequested;
+      let restoredOk = true;
+      if (originAccountId && this.accountStore.getCurrentAccountId() !== originAccountId) {
+        updateProgress({
+          stepLabel: isZh ? "正在切回原使用账号…" : "Restoring original account..."
+        });
+        try {
+          await this.switchToAccountSilentForWarmup(originAccountId);
+          if (this.composerBridge.isConnected()) {
+            const origAcc = this.accountStore.getAccountById(originAccountId);
+            if (origAcc) {
+              await this.composerBridge.refreshJetskiModels(origAcc.email).catch(() => undefined);
+            }
+          }
+        } catch (restoreErr) {
+          restoredOk = false;
+          this.output.appendLine(
+            `[warmup] Failed to restore original account: ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`
+          );
+        }
+      }
+
+      this.warmupProgress = null;
+      this.warmupCancelRequested = false;
+
+      const restoreNote = !restoredOk
+        ? isZh
+          ? "（注意：原账号回切失败，请手动点切换）"
+          : " (Warning: failed to restore original account)"
+        : originAccountId
+          ? isZh
+            ? "（已切回原账号）"
+            : " (original account restored)"
+          : "";
+
+      const summaryMsg = wasCancelled
+        ? isZh
+          ? `已停止批量唤醒：已完成 ${succeeded} 个，跳过 ${skipped} 个，异常 ${failed} 个${restoreNote}`
+          : `Batch warmup stopped: ${succeeded} warmed, ${skipped} skipped, ${failed} failed${restoreNote}`
+        : isZh
+          ? `✓ 批量唤醒完成：已触发 ${succeeded} 个，已在计时跳过 ${skipped} 个，异常 ${failed} 个${restoreNote}`
+          : `✓ Batch warmup done: ${succeeded} warmed, ${skipped} skipped, ${failed} failed${restoreNote}`;
+
+      const bannerTone =
+        failed > 0 && succeeded === 0 ? "error" : wasCancelled ? "info" : "success";
+      this.setBanner(
+        bannerTone,
+        errors.length > 0 ? `${summaryMsg} · ${errors[0]}` : summaryMsg,
+        { skipRefresh: true }
+      );
+      if (!wasCancelled) {
+        this.sidebarProvider.postMessage({ type: "warmup-finished" });
+      }
+      this.pushQuotaRefreshUiPatch();
+      await this.refreshAllViews();
+      if (!wasCancelled) {
+        void vscode.window.showInformationMessage(summaryMsg);
+      }
+    }
+  }
+
   private async handleHotSwitch(accountId?: string): Promise<void> {
     const isZh = this.isZh();
     let targetId = accountId;
@@ -2411,6 +2783,38 @@ class OnlyToolsController implements vscode.Disposable {
           await this.handleRefreshSingleAccount(msg.accountId);
         }
         break;
+      case "start-batch-warmup": {
+        const ids = Array.isArray(msg.accountIds)
+          ? msg.accountIds.filter((id): id is string => typeof id === "string")
+          : [];
+        const mode: WarmupBucketMode =
+          msg.mode === "gemini" || msg.mode === "claude" ? msg.mode : "gc";
+        if (ids.length > 0) {
+          void this.runBatchAccountWarmup(ids, mode);
+        } else {
+          void this.handlePromptBatchWarmup(mode);
+        }
+        break;
+      }
+      case "prompt-batch-warmup": {
+        const mode: WarmupBucketMode =
+          msg.mode === "gemini" || msg.mode === "claude" ? msg.mode : "gc";
+        void this.handlePromptBatchWarmup(mode);
+        break;
+      }
+      case "cancel-batch-warmup":
+        if (this.warmupProgress?.running) {
+          this.warmupCancelRequested = true;
+          this.warmupProgress = {
+            ...this.warmupProgress,
+            cancelling: true,
+            stepLabel: this.isZh()
+              ? "正在停止并准备切回原账号…"
+              : "Stopping and restoring original account..."
+          };
+          this.pushQuotaRefreshUiPatch();
+        }
+        break;
       case "update-refresh-settings": {
         const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
         if (typeof msg.enabled === "boolean") {
@@ -2674,6 +3078,7 @@ class OnlyToolsController implements vscode.Disposable {
       this.handleHotSwitch(typeof id === "string" ? id : undefined)
     );
     reg("onlytools.refreshQuotas", () => this.refreshAllQuotas({ trigger: "manual" }));
+    reg("onlytools.warmupAccounts", () => this.handlePromptBatchWarmup("gc"));
     reg("onlytools.pickQuotaModel", async () => {
       const current = this.accountStore.getAccounts().find((a) => a.isCurrent);
       if (!current || current.models.length === 0) return;

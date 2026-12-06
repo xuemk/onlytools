@@ -3,6 +3,20 @@ export type ConfiguredLocale = "auto" | AppLocale;
 
 export type QuotaGroupKey = "claude" | "gemini" | "argon" | "other";
 export type AutoSwitchQuotaGroup = "any" | "gemini" | "claude" | "argon";
+export type WarmupBucketMode = "gc" | "gemini" | "claude";
+
+export interface BatchWarmupProgress {
+  running: boolean;
+  cancelling?: boolean;
+  completed: number;
+  total: number;
+  currentAccountId?: string;
+  currentEmail?: string;
+  stepLabel: string;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+}
 
 export interface QuotaWindowBucket {
   bucketId: string;
@@ -611,6 +625,7 @@ export interface SidebarViewState {
   refreshingAccountIds?: string[];
   backgroundRefreshEnabled?: boolean;
   backgroundRefreshIntervalMinutes?: number;
+  warmupProgress?: BatchWarmupProgress | null;
   autoSwitchEnabled: boolean;
   autoSwitchThresholdPercent: number;
   autoSwitchQuotaGroup: AutoSwitchQuotaGroup;

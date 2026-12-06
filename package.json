@@ -76,6 +76,12 @@
         "icon": "$(refresh)"
       },
       {
+        "command": "onlytools.warmupAccounts",
+        "title": "%cmd.warmupAccounts%",
+        "category": "OnlyTools",
+        "icon": "$(zap)"
+      },
+      {
         "command": "onlytools.pickQuotaModel",
         "title": "%cmd.pickQuotaModel%",
         "category": "OnlyTools",

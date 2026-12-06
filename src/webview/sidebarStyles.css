@@ -322,15 +322,117 @@ button.status-dot-pill.interactive:hover {
 .toolbar-top {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 5px;
 }
 
 .search-wrap {
   position: relative;
-  flex: 1;
-  min-width: 0;
+  flex: 1 1 88px;
+  min-width: 76px;
   display: flex;
   align-items: center;
+}
+
+.bolt-ico {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.acc-select-chk {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--ui-primary);
+  cursor: pointer;
+}
+
+.sel-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--tone-info-border);
+  background: var(--tone-info-bg);
+  color: var(--tone-info);
+  font-size: 11px;
+}
+
+.sel-strip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.sel-strip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.warmup-progress-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  margin-bottom: 8px;
+  border-radius: 9px;
+  border: 1px solid var(--tone-info-border);
+  background: var(--tone-info-bg);
+  color: var(--ui-fg);
+}
+
+.warmup-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.warmup-progress-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.warmup-progress-left .refresh-ico {
+  color: var(--tone-info);
+  animation: onlytoolsSpin 0.75s linear infinite;
+  transform-origin: center;
+}
+
+.warmup-step-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.warmup-rail {
+  height: 3px;
+  border-radius: 999px;
+  background: var(--ui-pill-track);
+  overflow: hidden;
+}
+
+.warmup-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ui-primary);
+  transition: width 0.25s ease;
 }
 
 .search-icon {

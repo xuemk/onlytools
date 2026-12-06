@@ -9,6 +9,7 @@
   "cmd.importDesktopAccounts": "从桌面端管理器单向导入账号（不干扰桌面端）",
   "cmd.switchAccount": "无感热切换账号",
   "cmd.refreshQuotas": "刷新全部账号配额",
+  "cmd.warmupAccounts": "批量唤醒账号配额计时 (G+C 原生通道)",
   "cmd.pickQuotaModel": "选择状态栏展示模型",
   "cmd.forkSession": "分支当前会话（Fork）",
   "cmd.searchSessions": "全文检索历史会话",

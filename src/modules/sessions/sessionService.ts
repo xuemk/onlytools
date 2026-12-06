@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
@@ -13,8 +14,11 @@ import {
   ConversationToolEvent,
   ConversationTurn,
   GenerationTelemetry,
+  LanguageServerEndpoint,
   SessionDetailView,
-  SessionSummaryItem
+  SessionSummaryItem,
+  StoredAccountRecord,
+  WarmupBucketMode
 } from "../../types";
 
 interface LsTrajectorySummary {
@@ -588,6 +592,272 @@ export function formatConversationMarkdown(
   return lines.join("\n");
 }
 
+export const FIVE_HOUR_LOCKED_MAX_REMAINING_MS = (5 * 3600 - 900) * 1000;
+
+/**
+ * Checks whether a 5H quota bucket countdown has genuinely started (locked in) rather than
+ * still sitting idle at 100% with no resetTime or a rolling `updatedAt + 5h` preview.
+ */
+export function isFiveHourTimerAlreadyStarted(params: {
+  remainingFraction?: number;
+  percentage?: number;
+  resetTime?: string;
+  referenceMs?: number;
+  nowMs?: number;
+}): boolean {
+  const nowMs = params.nowMs ?? Date.now();
+  const resetMs = params.resetTime ? Date.parse(params.resetTime) : NaN;
+  if (!Number.isFinite(resetMs) || resetMs <= nowMs) {
+    return false;
+  }
+  if (
+    typeof params.remainingFraction === "number" &&
+    Number.isFinite(params.remainingFraction) &&
+    params.remainingFraction < 1
+  ) {
+    return true;
+  }
+  if (
+    typeof params.percentage === "number" &&
+    Number.isFinite(params.percentage) &&
+    params.percentage < 100
+  ) {
+    return true;
+  }
+  const baselineMs =
+    params.referenceMs && Number.isFinite(params.referenceMs) && params.referenceMs > 0
+      ? Math.min(nowMs, params.referenceMs)
+      : nowMs;
+  return resetMs - baselineMs <= FIVE_HOUR_LOCKED_MAX_REMAINING_MS;
+}
+
+export interface AccountWarmupStatus {
+  geminiStarted: boolean;
+  claudeSupported: boolean;
+  claudeStarted: boolean;
+  needsGemini: boolean;
+  needsClaude: boolean;
+  needsAny: boolean;
+}
+
+export function getAccountWarmupStatus(
+  acc: Pick<
+    StoredAccountRecord,
+    "tier" | "isDisabled" | "isForbidden" | "quotaGroups" | "models" | "quotaUpdatedAt"
+  >,
+  nowMs = Date.now()
+): AccountWarmupStatus {
+  const rawTier = (acc.tier || "").trim().toLowerCase();
+  const hasClaudeGroup = acc.quotaGroups.some((g) => g.key === "claude");
+  const hasClaudeModels = acc.models.some((m) => m.groupKey === "claude");
+  const isTrialOrFree =
+    rawTier.includes("trial") ||
+    rawTier.includes("试用") ||
+    rawTier.includes("free") ||
+    rawTier.includes("starter") ||
+    rawTier.includes("legacy");
+  const claudeSupported =
+    !isTrialOrFree &&
+    (hasClaudeGroup || hasClaudeModels || rawTier.includes("pro") || rawTier.includes("ultra"));
+
+  const geminiGrp = acc.quotaGroups.find((g) => g.key === "gemini");
+  const g5hBucket = geminiGrp?.buckets.find((b) => b.window === "5h");
+  const geminiStarted = geminiGrp
+    ? isFiveHourTimerAlreadyStarted({
+        remainingFraction: g5hBucket?.remainingFraction,
+        percentage: geminiGrp.fiveHourPercent,
+        resetTime: g5hBucket?.resetTime ?? geminiGrp.fiveHourResetTime,
+        referenceMs: acc.quotaUpdatedAt,
+        nowMs
+      })
+    : false;
+
+  const claudeGrp = acc.quotaGroups.find((g) => g.key === "claude");
+  const c5hBucket = claudeGrp?.buckets.find((b) => b.window === "5h");
+  const claudeStarted = !claudeSupported
+    ? true
+    : claudeGrp
+      ? isFiveHourTimerAlreadyStarted({
+          remainingFraction: c5hBucket?.remainingFraction,
+          percentage: claudeGrp.fiveHourPercent,
+          resetTime: c5hBucket?.resetTime ?? claudeGrp.fiveHourResetTime,
+          referenceMs: acc.quotaUpdatedAt,
+          nowMs
+        })
+      : false;
+
+  const blocked = Boolean(acc.isDisabled || acc.isForbidden);
+  const needsGemini = !blocked && !geminiStarted;
+  const needsClaude = !blocked && claudeSupported && !claudeStarted;
+  return {
+    geminiStarted,
+    claudeSupported,
+    claudeStarted,
+    needsGemini,
+    needsClaude,
+    needsAny: needsGemini || needsClaude
+  };
+}
+
+export function accountNeedsQuotaWarmup(
+  acc: Pick<
+    StoredAccountRecord,
+    "tier" | "isDisabled" | "isForbidden" | "quotaGroups" | "models" | "quotaUpdatedAt"
+  >,
+  mode: WarmupBucketMode = "gc",
+  nowMs = Date.now()
+): boolean {
+  const st = getAccountWarmupStatus(acc, nowMs);
+  if (mode === "gemini") return st.needsGemini;
+  if (mode === "claude") return st.needsClaude;
+  return st.needsAny;
+}
+
+export interface LsClientModelConfigItem {
+  label?: string;
+  disabled?: boolean;
+  modelOrAlias?: { model?: string; alias?: string };
+  quotaInfo?: { remainingFraction?: number; resetTime?: string };
+}
+
+export interface PlannedWarmupModelTarget {
+  bucket: "gemini" | "claude";
+  label: string;
+  modelEnum: string;
+  modelOrAlias: { model?: string; alias?: string };
+}
+
+function classifyWarmupModelBucket(label: string, modelId: string): "gemini" | "claude" | null {
+  const combined = `${label} ${modelId}`.toLowerCase();
+  if (combined.includes("claude") || combined.includes("sonnet") || combined.includes("opus")) {
+    return "claude";
+  }
+  if (
+    combined.includes("gemini") ||
+    combined.includes("hydrogen") ||
+    combined.includes("carbon") ||
+    combined.includes("neon")
+  ) {
+    return "gemini";
+  }
+  return null;
+}
+
+function rankGeminiWarmupCandidate(label: string, modelId: string): number {
+  const s = `${label} ${modelId}`.toLowerCase();
+  let score = 0;
+  if (s.includes("hydrogen") || s.includes("flash")) score += 300;
+  else if (s.includes("carbon")) score += 200;
+  else if (s.includes("neon")) score += 100;
+  else if (s.includes("gemini-4")) score += 80;
+  if (s.includes("(low)") || s.includes("_low") || s.endsWith("-low")) score += 20;
+  else if (s.includes("(medium)")) score += 10;
+  return score;
+}
+
+function rankClaudeWarmupCandidate(label: string, modelId: string): number {
+  const s = `${label} ${modelId}`.toLowerCase();
+  let score = 0;
+  if (s.includes("sonnet")) score += 200;
+  else if (s.includes("opus")) score += 100;
+  if (s.includes("(low)") || s.includes("_low") || s.endsWith("-low")) score += 20;
+  return score;
+}
+
+export function planAccountWarmupModels(params: {
+  clientModelConfigs: LsClientModelConfigItem[];
+  storedAccount?: StoredAccountRecord;
+  mode?: WarmupBucketMode;
+  forceSendWhenTicking?: boolean;
+  nowMs?: number;
+}): {
+  targets: PlannedWarmupModelTarget[];
+  skippedBuckets: Array<"gemini" | "claude">;
+} {
+  const nowMs = params.nowMs ?? Date.now();
+  const mode = params.mode ?? "gc";
+  const forceAll = Boolean(params.forceSendWhenTicking);
+
+  const geminiCandidates: Array<LsClientModelConfigItem & { score: number }> = [];
+  const claudeCandidates: Array<LsClientModelConfigItem & { score: number }> = [];
+
+  for (const cfg of params.clientModelConfigs || []) {
+    if (!cfg || cfg.disabled === true) continue;
+    const modelEnum = String(cfg.modelOrAlias?.model || cfg.modelOrAlias?.alias || "").trim();
+    if (!modelEnum) continue;
+    const label = String(cfg.label || modelEnum).trim();
+    const bucket = classifyWarmupModelBucket(label, modelEnum);
+    if (bucket === "gemini") {
+      geminiCandidates.push({ ...cfg, score: rankGeminiWarmupCandidate(label, modelEnum) });
+    } else if (bucket === "claude") {
+      claudeCandidates.push({ ...cfg, score: rankClaudeWarmupCandidate(label, modelEnum) });
+    }
+  }
+
+  geminiCandidates.sort((a, b) => b.score - a.score);
+  claudeCandidates.sort((a, b) => b.score - a.score);
+
+  const storedStatus = params.storedAccount
+    ? getAccountWarmupStatus(params.storedAccount, nowMs)
+    : null;
+
+  const isGroupLiveStarted = (items: LsClientModelConfigItem[], storedStarted: boolean): boolean => {
+    if (storedStarted) return true;
+    return items.some((item) =>
+      isFiveHourTimerAlreadyStarted({
+        remainingFraction: item.quotaInfo?.remainingFraction,
+        resetTime: item.quotaInfo?.resetTime,
+        referenceMs: nowMs,
+        nowMs
+      })
+    );
+  };
+
+  const targets: PlannedWarmupModelTarget[] = [];
+  const skippedBuckets: Array<"gemini" | "claude"> = [];
+
+  if (mode === "gc" || mode === "gemini") {
+    const pickG = geminiCandidates[0];
+    if (pickG) {
+      const gStarted = isGroupLiveStarted(geminiCandidates, Boolean(storedStatus?.geminiStarted));
+      if (!forceAll && gStarted) {
+        skippedBuckets.push("gemini");
+      } else {
+        const enumVal = String(pickG.modelOrAlias?.model || pickG.modelOrAlias?.alias || "").trim();
+        targets.push({
+          bucket: "gemini",
+          label: String(pickG.label || enumVal),
+          modelEnum: enumVal,
+          modelOrAlias: pickG.modelOrAlias || { model: enumVal }
+        });
+      }
+    }
+  }
+
+  if (mode === "gc" || mode === "claude") {
+    const pickC = claudeCandidates[0];
+    if (pickC) {
+      const cStarted = isGroupLiveStarted(
+        claudeCandidates,
+        storedStatus ? storedStatus.claudeStarted : false
+      );
+      if (!forceAll && cStarted) {
+        skippedBuckets.push("claude");
+      } else {
+        const enumVal = String(pickC.modelOrAlias?.model || pickC.modelOrAlias?.alias || "").trim();
+        targets.push({
+          bucket: "claude",
+          label: String(pickC.label || enumVal),
+          modelEnum: enumVal,
+          modelOrAlias: pickC.modelOrAlias || { model: enumVal }
+        });
+      }
+    }
+  }
+
+  return { targets, skippedBuckets };
+}
+
 export class SessionService {
   private titleMap = new Map<string, string>();
 
@@ -929,5 +1199,217 @@ export class SessionService {
       isZh: options.isZh ?? true,
       offlineGenerations: metrics?.generations
     });
+  }
+
+  private async resolveEndpointForWarmup(
+    expectedEmail: string,
+    shouldCancel?: () => boolean
+  ): Promise<{
+    endpoint: LanguageServerEndpoint;
+    clientModelConfigs: LsClientModelConfigItem[];
+  }> {
+    const targetLower = expectedEmail.trim().toLowerCase();
+    const deadline = Date.now() + 5_000;
+    let lastConfigs: LsClientModelConfigItem[] = [];
+
+    while (Date.now() < deadline) {
+      if (shouldCancel?.()) {
+        throw new Error("warmup_cancelled");
+      }
+      const endpoints = await this.lsClient.discoverAllIdeEndpoints().catch(() => []);
+      const candidates =
+        endpoints.length > 0
+          ? endpoints
+          : await this.lsClient
+              .getPreferredEndpoint(true)
+              .then((ep) => (ep ? [ep] : []))
+              .catch(() => []);
+
+      for (const ep of candidates) {
+        try {
+          const status = await this.lsClient.callJsonRpc<{
+            userStatus?: {
+              email?: string;
+              cascadeModelConfigData?: { clientModelConfigs?: LsClientModelConfigItem[] };
+            };
+          }>("GetUserStatus", { metadata: { ideName: "antigravity-ide" } }, ep, 4_000);
+          const epEmail = status.userStatus?.email?.trim().toLowerCase();
+          const cfgs = status.userStatus?.cascadeModelConfigData?.clientModelConfigs || [];
+          if (cfgs.length > 0) lastConfigs = cfgs;
+          if (epEmail === targetLower && cfgs.length > 0) {
+            return { endpoint: ep, clientModelConfigs: cfgs };
+          }
+        } catch {
+          // Try next endpoint / wait for Hub to settle
+        }
+      }
+
+      await new Promise((r) => setTimeout(r, 350));
+    }
+
+    if (lastConfigs.length > 0) {
+      throw new Error(`ide_ls_account_mismatch: ${expectedEmail}`);
+    }
+    throw new Error(`ide_ls_account_not_ready: ${expectedEmail}`);
+  }
+
+  /**
+   * Sends minimal genuine conversation turn(s) strictly through the running Antigravity IDE
+   * official backend (`LanguageServerService`: StartCascade -> SendUserCascadeMessage ->
+   * GetCascadeTrajectorySteps -> DeleteCascadeTrajectory) so 5H quota timers lock in without
+   * leaving temporary test chats in history or ever calling external proxy/direct generation APIs.
+   */
+  public async warmupCurrentAccountViaNativeCascade(params: {
+    expectedEmail: string;
+    storedAccount?: StoredAccountRecord;
+    mode?: WarmupBucketMode;
+    forceSendWhenTicking?: boolean;
+    workspaceUris?: string[];
+    shouldCancel?: () => boolean;
+    onSubStep?: (stepText: string) => void;
+    pollIntervalMs?: number;
+    stepTimeoutMs?: number;
+    nowMs?: number;
+  }): Promise<{
+    triggeredBuckets: Array<"gemini" | "claude">;
+    skippedBuckets: Array<"gemini" | "claude">;
+    alreadyTicking: boolean;
+  }> {
+    const { endpoint, clientModelConfigs } = await this.resolveEndpointForWarmup(
+      params.expectedEmail,
+      params.shouldCancel
+    );
+
+    const { targets, skippedBuckets } = planAccountWarmupModels({
+      clientModelConfigs,
+      storedAccount: params.storedAccount,
+      mode: params.mode ?? "gc",
+      forceSendWhenTicking: params.forceSendWhenTicking,
+      nowMs: params.nowMs
+    });
+
+    if (targets.length === 0) {
+      return { triggeredBuckets: [], skippedBuckets, alreadyTicking: true };
+    }
+
+    const pollIntervalMs = Math.max(5, params.pollIntervalMs ?? 600);
+    const stepTimeoutMs = Math.max(500, params.stepTimeoutMs ?? 20_000);
+    const triggeredBuckets: Array<"gemini" | "claude"> = [];
+
+    for (const target of targets) {
+      if (params.shouldCancel?.()) {
+        throw new Error("warmup_cancelled");
+      }
+
+      params.onSubStep?.(
+        target.bucket === "gemini"
+          ? `发送 Gemini 原生对话 (${target.label})…`
+          : `发送 Claude 原生对话 (${target.label})…`
+      );
+
+      const reqCascadeId = randomUUID();
+      let activeCascadeId: string = reqCascadeId;
+      let completedTurn = false;
+
+      try {
+        const startRes = await this.lsClient.callJsonRpc<{ cascadeId?: string }>(
+          "StartCascade",
+          {
+            cascadeId: reqCascadeId,
+            source: "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
+            ...(target.modelEnum ? { requestedModel: target.modelEnum } : {}),
+            workspaceUris: params.workspaceUris ?? []
+          },
+          endpoint,
+          12_000
+        );
+        if (startRes?.cascadeId) {
+          activeCascadeId = startRes.cascadeId;
+        }
+
+        const buildSendPayload = (agenticMode: boolean) => ({
+          metadata: { ideName: "antigravity-ide" },
+          cascadeId: activeCascadeId,
+          items: [{ text: "Reply with 1 only. Do not use any tools." }],
+          cascadeConfig: {
+            plannerConfig: {
+              conversational: { agenticMode },
+              ...(target.modelEnum ? { planModel: target.modelEnum } : {}),
+              requestedModel: target.modelOrAlias
+            }
+          },
+          clientType: "CHAT_CLIENT_REQUEST_STREAM_CLIENT_TYPE_IDE"
+        });
+
+        try {
+          await this.lsClient.callJsonRpc(
+            "SendUserCascadeMessage",
+            buildSendPayload(false),
+            endpoint,
+            20_000
+          );
+        } catch (sendErr) {
+          const msg = sendErr instanceof Error ? sendErr.message : String(sendErr);
+          if (/HTTP 400|invalid/i.test(msg)) {
+            await this.lsClient.callJsonRpc(
+              "SendUserCascadeMessage",
+              buildSendPayload(true),
+              endpoint,
+              20_000
+            );
+          } else {
+            throw sendErr;
+          }
+        }
+
+        const stepDeadline = Date.now() + stepTimeoutMs;
+        while (Date.now() < stepDeadline) {
+          if (params.shouldCancel?.()) {
+            throw new Error("warmup_cancelled");
+          }
+          await new Promise((r) => setTimeout(r, pollIntervalMs));
+          const stepsRes = await this.lsClient
+            .callJsonRpc<LsStepsResponse>(
+              "GetCascadeTrajectorySteps",
+              { cascadeId: activeCascadeId, stepOffset: 0 },
+              endpoint,
+              6_000
+            )
+            .catch(() => ({ steps: [] as LsStepItem[] }));
+          const steps = stepsRes.steps || [];
+          const hasReply = steps.some((st) =>
+            Boolean(
+              st?.plannerResponse?.response ||
+                st?.plannerResponse?.modifiedResponse ||
+                st?.plannerResponse?.thinking
+            )
+          );
+          const allSettled =
+            steps.length >= 2 &&
+            !steps.some((st) => /RUNNING|PENDING|IN_PROGRESS/i.test(st?.status || ""));
+          if (hasReply || allSettled) {
+            completedTurn = true;
+            break;
+          }
+        }
+
+        triggeredBuckets.push(target.bucket);
+        this.output.appendLine(
+          `[warmup] Triggered ${target.bucket} (${target.label}) on ${params.expectedEmail} (cascade=${activeCascadeId}, settled=${completedTurn})`
+        );
+      } finally {
+        if (!completedTurn) {
+          await this.lsClient
+            .callJsonRpc("CancelCascadeInvocation", { cascadeId: activeCascadeId }, endpoint, 3_000)
+            .catch(() => undefined);
+        }
+        await this.lsClient
+          .callJsonRpc("DeleteCascadeTrajectory", { cascadeId: activeCascadeId }, endpoint, 5_000)
+          .catch(() => undefined);
+        this.titleMap.delete(activeCascadeId);
+      }
+    }
+
+    return { triggeredBuckets, skippedBuckets, alreadyTicking: false };
   }
 }
