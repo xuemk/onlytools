@@ -1,0 +1,240 @@
+{
+  "name": "onlytools",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "version": "1.0.0",
+  "publisher": "onlytools",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xuemk/onlytools.git"
+  },
+  "homepage": "https://github.com/xuemk/onlytools#readme",
+  "bugs": {
+    "url": "https://github.com/xuemk/onlytools/issues"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "*"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "onlytools",
+          "title": "%sidebar.title%",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "onlytools": [
+        {
+          "type": "webview",
+          "id": "onlytools.sidebarView",
+          "name": "%sidebar.viewName%",
+          "contextualTitle": "%sidebar.contextualTitle%",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "onlytools.openDashboard",
+        "title": "%cmd.openDashboard%",
+        "category": "OnlyTools",
+        "icon": "$(graph)"
+      },
+      {
+        "command": "onlytools.addAccount",
+        "title": "%cmd.addAccount%",
+        "category": "OnlyTools",
+        "icon": "$(add)"
+      },
+      {
+        "command": "onlytools.importDesktopAccounts",
+        "title": "%cmd.importDesktopAccounts%",
+        "category": "OnlyTools",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "onlytools.switchAccount",
+        "title": "%cmd.switchAccount%",
+        "category": "OnlyTools",
+        "icon": "$(arrow-swap)"
+      },
+      {
+        "command": "onlytools.refreshQuotas",
+        "title": "%cmd.refreshQuotas%",
+        "category": "OnlyTools",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "onlytools.pickQuotaModel",
+        "title": "%cmd.pickQuotaModel%",
+        "category": "OnlyTools",
+        "icon": "$(symbol-parameter)"
+      },
+      {
+        "command": "onlytools.forkSession",
+        "title": "%cmd.forkSession%",
+        "category": "OnlyTools",
+        "icon": "$(repo-forked)"
+      },
+      {
+        "command": "onlytools.searchSessions",
+        "title": "%cmd.searchSessions%",
+        "category": "OnlyTools",
+        "icon": "$(search)"
+      },
+      {
+        "command": "onlytools.exportSessionMarkdown",
+        "title": "%cmd.exportSessionMarkdown%",
+        "category": "OnlyTools",
+        "icon": "$(markdown)"
+      },
+      {
+        "command": "onlytools.toggleWorkbenchPatch",
+        "title": "%cmd.toggleWorkbenchPatch%",
+        "category": "OnlyTools",
+        "icon": "$(paintcan)"
+      },
+      {
+        "command": "onlytools.restoreWorkbenchClean",
+        "title": "%cmd.restoreWorkbenchClean%",
+        "category": "OnlyTools",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "onlytools.enableIdeIsolation",
+        "title": "%cmd.enableIdeIsolation%",
+        "category": "OnlyTools",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "onlytools.disableIdeIsolation",
+        "title": "%cmd.disableIdeIsolation%",
+        "category": "OnlyTools",
+        "icon": "$(unlock)"
+      },
+      {
+        "command": "onlytools.showOutput",
+        "title": "%cmd.showOutput%",
+        "category": "OnlyTools",
+        "icon": "$(output)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "onlytools.openDashboard",
+          "when": "view == onlytools.sidebarView",
+          "group": "navigation@0"
+        },
+        {
+          "command": "onlytools.addAccount",
+          "when": "view == onlytools.sidebarView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "onlytools.refreshQuotas",
+          "when": "view == onlytools.sidebarView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "onlytools.showOutput",
+          "when": "view == onlytools.sidebarView",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "%config.title%",
+      "properties": {
+        "onlytools.language": {
+          "type": "string",
+          "enum": ["zh-CN", "en", "auto"],
+          "default": "zh-CN",
+          "description": "%config.language%"
+        },
+        "onlytools.backgroundRefreshEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.backgroundRefreshEnabled%"
+        },
+        "onlytools.backgroundRefreshIntervalMinutes": {
+          "type": "number",
+          "default": 7,
+          "minimum": 2,
+          "maximum": 1440,
+          "description": "%config.backgroundRefreshIntervalMinutes%"
+        },
+        "onlytools.autoSwitchEnabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.autoSwitchEnabled%"
+        },
+        "onlytools.autoSwitchThresholdPercent": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "maximum": 50,
+          "description": "%config.autoSwitchThresholdPercent%"
+        },
+        "onlytools.autoSwitchQuotaGroup": {
+          "type": "string",
+          "enum": ["any", "gemini", "claude"],
+          "default": "any",
+          "description": "%config.autoSwitchQuotaGroup%"
+        },
+        "onlytools.dashboardIncludeHubData": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.dashboardIncludeHubData%"
+        },
+        "onlytools.currency": {
+          "type": "string",
+          "enum": ["USD", "CNY", "HKD", "TWD", "EUR", "GBP", "JPY", "KRW"],
+          "default": "USD",
+          "description": "%config.currency%"
+        },
+        "onlytools.composerOverlayEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.composerOverlayEnabled%"
+        },
+        "onlytools.composerDebugPort": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "%config.composerDebugPort%"
+        },
+        "onlytools.autoImportOnStartupOnce": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.autoImportOnStartupOnce%"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "test": "node --test tests/core-and-modules.test.mjs",
+    "vscode:prepublish": "npm run typecheck && npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/vscode": "^1.90.0",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.8.3"
+  }
+}

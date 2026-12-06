@@ -1,0 +1,10 @@
+node_modules/
+dist/
+out/
+media/*.js
+media/sidebar.css
+media/dashboard.css
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
