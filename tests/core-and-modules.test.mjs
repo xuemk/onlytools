@@ -3380,6 +3380,73 @@ test("27. Warmup rejects 403 Terms of Service / empty error steps & marks accoun
   assert.ok(extSrc.includes("isAccountRestrictionErrorMessage"));
 });
 
+test("28. AccountStore downward & upward moveAccountInOrder with interleaved disabled/current + sidebar drag wiring", async () => {
+  // 28A: Simulate realistic interleaved index.order (enabled + disabled + middle current account)
+  const home = fs.mkdtempSync(path.join(testTmpRoot, "drag-order-"));
+  const paths = mod.resolveOnlyToolsPaths(home);
+  const store = new mod.AccountStore(paths);
+
+  const a1 = (await store.upsertAccount({ email: "a1@example.com", source: "oauth" })).account;
+  const d1 = (await store.upsertAccount({ email: "d1@example.com", source: "oauth" })).account;
+  const aCur = (await store.upsertAccount({ email: "cur@example.com", source: "oauth", markCurrent: true })).account;
+  const a2 = (await store.upsertAccount({ email: "a2@example.com", source: "oauth" })).account;
+  const a3 = (await store.upsertAccount({ email: "a3@example.com", source: "oauth" })).account;
+  const d2 = (await store.upsertAccount({ email: "d2@example.com", source: "oauth" })).account;
+
+  store.setAccountDisabled(d1.id, true);
+  store.setAccountDisabled(d2.id, true);
+  store.reorderAccounts([a1.id, d1.id, aCur.id, a2.id, a3.id, d2.id]);
+
+  // Initial visible order: [cur, a1, a2, a3, d1, d2]
+  assert.deepEqual(
+    store.getAccounts().map((a) => a.email),
+    ["cur@example.com", "a1@example.com", "a2@example.com", "a3@example.com", "d1@example.com", "d2@example.com"]
+  );
+
+  // Move top non-current enabled account a1 downward AFTER adjacent a2
+  store.moveAccountInOrder(a1.id, a2.id, "after");
+  assert.deepEqual(
+    store.getAccounts().map((a) => a.email),
+    ["cur@example.com", "a2@example.com", "a1@example.com", "a3@example.com", "d1@example.com", "d2@example.com"]
+  );
+
+  // Move a2 downward AFTER last enabled account a3
+  store.moveAccountInOrder(a2.id, a3.id, "after");
+  assert.deepEqual(
+    store.getAccounts().map((a) => a.email),
+    ["cur@example.com", "a1@example.com", "a3@example.com", "a2@example.com", "d1@example.com", "d2@example.com"]
+  );
+
+  // Move a2 upward BEFORE a3
+  store.moveAccountInOrder(a2.id, a3.id, "before");
+  assert.deepEqual(
+    store.getAccounts().map((a) => a.email),
+    ["cur@example.com", "a1@example.com", "a2@example.com", "a3@example.com", "d1@example.com", "d2@example.com"]
+  );
+
+  // Move a3 upward onto pinned current account (places right after current, before a1)
+  store.moveAccountInOrder(a3.id, aCur.id, "after");
+  assert.deepEqual(
+    store.getAccounts().map((a) => a.email),
+    ["cur@example.com", "a3@example.com", "a1@example.com", "a2@example.com", "d1@example.com", "d2@example.com"]
+  );
+
+  // Move disabled d1 downward AFTER d2
+  store.moveAccountInOrder(d1.id, d2.id, "after");
+  assert.deepEqual(
+    store.getAccounts().map((a) => a.email),
+    ["cur@example.com", "a3@example.com", "a1@example.com", "a2@example.com", "d2@example.com", "d1@example.com"]
+  );
+
+  // 28B: Verify direction-aware, cross-group-clamped container drag logic & zero innerHTML in sidebarApp.ts
+  const sidebarSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/webview/sidebarApp.ts"), "utf8");
+  assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(sidebarSrc), false);
+  assert.ok(sidebarSrc.includes("resolveAccountDropPlacement"));
+  assert.ok(sidebarSrc.includes("activeDropTarget"));
+  assert.ok(sidebarSrc.includes("pendingRenderAfterDrag"));
+  assert.ok(sidebarSrc.includes("dataset.accId"));
+});
+
 test.after(() => {
   fs.rmSync(testTmpRoot, { recursive: true, force: true });
 });

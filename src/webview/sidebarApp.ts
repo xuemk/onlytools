@@ -45,6 +45,8 @@ let viewState: SidebarViewState | null = null;
 let lastCurrentAccountId: string | null | undefined = undefined;
 let highlightCurrentUntil = 0;
 let draggingAccountId: string | null = null;
+let activeDropTarget: { targetId: string; position: "before" | "after" } | null = null;
+let pendingRenderAfterDrag = false;
 let sessionSearchResults: Array<{
   conversationId: string;
   title: string;
@@ -516,6 +518,69 @@ function clearDragIndicators(): void {
   document.querySelectorAll(".acc-card").forEach((node) => {
     node.classList.remove("drag-over-top", "drag-over-bottom", "dragging");
   });
+}
+
+function clearDropTargetHighlight(root: ParentNode = document): void {
+  root.querySelectorAll(".acc-card").forEach((node) => {
+    node.classList.remove("drag-over-top", "drag-over-bottom");
+  });
+}
+
+function resolveAccountDropPlacement(
+  visibleAccounts: StoredAccountRecord[],
+  draggedId: string,
+  hoverTargetId: string,
+  pointerY: number,
+  targetRect: { top: number; height: number }
+): { targetId: string; position: "before" | "after" } | null {
+  const srcIdx = visibleAccounts.findIndex((a) => a.id === draggedId);
+  const tgtIdx = visibleAccounts.findIndex((a) => a.id === hoverTargetId);
+  if (srcIdx < 0 || tgtIdx < 0) return null;
+
+  const draggedAcc = visibleAccounts[srcIdx];
+  const hoverAcc = visibleAccounts[tgtIdx];
+  if (draggedAcc.isCurrent) return null;
+
+  if (!draggedAcc.isDisabled) {
+    if (hoverAcc.isCurrent) {
+      return srcIdx === 1 ? null : { targetId: hoverAcc.id, position: "after" };
+    }
+    if (hoverAcc.isDisabled) {
+      let lastEnabled: StoredAccountRecord | undefined;
+      for (let i = visibleAccounts.length - 1; i >= 0; i--) {
+        const candidate = visibleAccounts[i];
+        if (!candidate.isCurrent && !candidate.isDisabled) {
+          lastEnabled = candidate;
+          break;
+        }
+      }
+      if (!lastEnabled || lastEnabled.id === draggedId) return null;
+      return { targetId: lastEnabled.id, position: "after" };
+    }
+  } else {
+    if (!hoverAcc.isDisabled || hoverAcc.isCurrent) {
+      const firstDisabled = visibleAccounts.find((a) => a.isDisabled && !a.isCurrent);
+      if (!firstDisabled || firstDisabled.id === draggedId) return null;
+      return { targetId: firstDisabled.id, position: "before" };
+    }
+  }
+
+  if (draggedId === hoverAcc.id) return null;
+
+  if (tgtIdx === srcIdx + 1) {
+    return { targetId: hoverAcc.id, position: "after" };
+  }
+  if (tgtIdx === srcIdx - 1) {
+    return { targetId: hoverAcc.id, position: "before" };
+  }
+
+  const ratio =
+    srcIdx < tgtIdx ? 0.25 : 0.75;
+  const placeBefore =
+    srcIdx < tgtIdx
+      ? pointerY < targetRect.top + targetRect.height * ratio
+      : pointerY <= targetRect.top + targetRect.height * ratio;
+  return { targetId: hoverAcc.id, position: placeBefore ? "before" : "after" };
 }
 
 function renderSettingsDrawer(s: SidebarViewState, isZh: boolean): HTMLElement {
@@ -1311,6 +1376,126 @@ function renderAccountsTab(container: HTMLElement, s: SidebarViewState, isZh: bo
       )
     );
   }
+
+  if (dragEnabled) {
+    const findHoverCardAtY = (
+      clientY: number,
+      eventTarget: EventTarget | null
+    ): HTMLElement | null => {
+      const baseEl =
+        eventTarget instanceof Element
+          ? eventTarget
+          : (eventTarget as Node | null)?.parentElement ?? null;
+      const direct = baseEl?.closest<HTMLElement>(".acc-card[data-acc-id]");
+      if (direct && accList.contains(direct)) {
+        return direct;
+      }
+      const cards = Array.from(
+        accList.querySelectorAll<HTMLElement>(".acc-card[data-acc-id]")
+      );
+      if (cards.length === 0) return null;
+      const firstRect = cards[0].getBoundingClientRect();
+      if (clientY < firstRect.top) return cards[0];
+      const lastCard = cards[cards.length - 1];
+      if (clientY > lastCard.getBoundingClientRect().bottom) return lastCard;
+
+      let closest = cards[0];
+      let minDist = Number.POSITIVE_INFINITY;
+      for (const c of cards) {
+        const r = c.getBoundingClientRect();
+        const dist = Math.abs(clientY - (r.top + r.height / 2));
+        if (dist < minDist) {
+          minDist = dist;
+          closest = c;
+        }
+      }
+      return closest;
+    };
+
+    container.addEventListener("dragover", (e) => {
+      if (!draggingAccountId) return;
+      const hoverCard = findHoverCardAtY(e.clientY, e.target);
+      const hoverId = hoverCard?.dataset.accId;
+      if (!hoverCard || !hoverId) {
+        activeDropTarget = null;
+        clearDropTargetHighlight(accList);
+        return;
+      }
+      const placement = resolveAccountDropPlacement(
+        sorted,
+        draggingAccountId,
+        hoverId,
+        e.clientY,
+        hoverCard.getBoundingClientRect()
+      );
+      clearDropTargetHighlight(accList);
+      if (!placement) {
+        activeDropTarget = null;
+        return;
+      }
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = "move";
+      }
+      activeDropTarget = placement;
+      const targetCard = Array.from(
+        accList.querySelectorAll<HTMLElement>(".acc-card")
+      ).find((node) => node.dataset.accId === placement.targetId);
+      if (targetCard) {
+        targetCard.classList.add(
+          placement.position === "before" ? "drag-over-top" : "drag-over-bottom"
+        );
+      }
+    });
+
+    container.addEventListener("drop", (e) => {
+      e.preventDefault();
+      const srcId = draggingAccountId || e.dataTransfer?.getData("text/plain") || "";
+      let placement = activeDropTarget;
+      if (!placement && srcId) {
+        const hoverCard = findHoverCardAtY(e.clientY, e.target);
+        const hoverId = hoverCard?.dataset.accId;
+        if (hoverCard && hoverId) {
+          placement = resolveAccountDropPlacement(
+            sorted,
+            srcId,
+            hoverId,
+            e.clientY,
+            hoverCard.getBoundingClientRect()
+          );
+        }
+      }
+
+      draggingAccountId = null;
+      activeDropTarget = null;
+      pendingRenderAfterDrag = false;
+      clearDragIndicators();
+
+      if (!srcId || !placement || !viewState || srcId === placement.targetId) {
+        render();
+        return;
+      }
+
+      const draggedAcc = viewState.accounts.find((a) => a.id === srcId);
+      if (draggedAcc) {
+        const rest = viewState.accounts.filter((a) => a.id !== srcId);
+        const tgtIdx = rest.findIndex((a) => a.id === placement.targetId);
+        if (tgtIdx >= 0) {
+          rest.splice(placement.position === "before" ? tgtIdx : tgtIdx + 1, 0, draggedAcc);
+          viewState = { ...viewState, accounts: rest };
+        }
+      }
+      render();
+
+      vscodeApi.postMessage({
+        type: "move-account-order",
+        draggedId: srcId,
+        targetId: placement.targetId,
+        position: placement.position
+      });
+    });
+  }
+
   container.appendChild(accList);
 }
 
@@ -1329,6 +1514,7 @@ function renderAccountCard(
   const card = el("div", {
     className: `acc-card${acc.isCurrent ? " current" : ""}${isJustSwitched ? " just-switched" : ""}${isJustRefreshed ? " just-refreshed" : ""}${acc.isDisabled ? " disabled" : ""}`
   });
+  card.dataset.accId = acc.id;
 
   const displayTier = resolveDisplayTier(acc);
   let tierBadge: HTMLElement;
@@ -1544,104 +1730,39 @@ function renderAccountCard(
 
   card.appendChild(leftWrap);
 
-  if (dragEnabled) {
-    if (!acc.isCurrent) {
-      let dragBlockedByControl = false;
-      card.draggable = true;
-      card.addEventListener("pointerdown", (e) => {
-        const targetEl = e.target as HTMLElement | null;
-        dragBlockedByControl = Boolean(targetEl?.closest("button, input, select, a"));
-      });
-      card.addEventListener("pointerup", () => {
-        dragBlockedByControl = false;
-      });
-      card.addEventListener("dragstart", (e) => {
-        if (dragBlockedByControl) {
-          e.preventDefault();
-          return;
-        }
-        draggingAccountId = acc.id;
-        card.classList.add("dragging");
-        if (e.dataTransfer) {
-          e.dataTransfer.effectAllowed = "move";
-          e.dataTransfer.setData("text/plain", acc.id);
-        }
-      });
-      card.addEventListener("dragend", () => {
-        draggingAccountId = null;
-        dragBlockedByControl = false;
-        clearDragIndicators();
-      });
-    }
-
-    card.addEventListener("dragover", (e) => {
-      if (!draggingAccountId || draggingAccountId === acc.id) return;
-      const draggedPreview = viewState?.accounts.find((a) => a.id === draggingAccountId);
-      if (draggedPreview) {
-        const compatible = draggedPreview.isDisabled
-          ? acc.isDisabled && !acc.isCurrent
-          : acc.isCurrent || !acc.isDisabled;
-        if (!compatible) return;
+  if (dragEnabled && !acc.isCurrent) {
+    let dragBlockedByControl = false;
+    card.draggable = true;
+    card.addEventListener("pointerdown", (e) => {
+      const targetEl = e.target as HTMLElement | null;
+      dragBlockedByControl = Boolean(targetEl?.closest("button, input, select, a"));
+    });
+    card.addEventListener("pointerup", () => {
+      dragBlockedByControl = false;
+    });
+    card.addEventListener("dragstart", (e) => {
+      if (dragBlockedByControl) {
+        e.preventDefault();
+        return;
       }
-      e.preventDefault();
+      draggingAccountId = acc.id;
+      activeDropTarget = null;
+      pendingRenderAfterDrag = false;
+      card.classList.add("dragging");
       if (e.dataTransfer) {
-        e.dataTransfer.dropEffect = "move";
-      }
-      document.querySelectorAll(".acc-card").forEach((node) => {
-        node.classList.remove("drag-over-top", "drag-over-bottom");
-      });
-      if (acc.isCurrent) {
-        card.classList.add("drag-over-bottom");
-      } else {
-        const rect = card.getBoundingClientRect();
-        const placeBefore = e.clientY < rect.top + rect.height / 2;
-        card.classList.add(placeBefore ? "drag-over-top" : "drag-over-bottom");
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", acc.id);
       }
     });
-
-    card.addEventListener("drop", (e) => {
-      e.preventDefault();
-      const srcId = draggingAccountId || e.dataTransfer?.getData("text/plain") || "";
+    card.addEventListener("dragend", () => {
       draggingAccountId = null;
+      activeDropTarget = null;
+      dragBlockedByControl = false;
       clearDragIndicators();
-      if (!srcId || srcId === acc.id || !viewState) return;
-
-      const draggedAcc = viewState.accounts.find((a) => a.id === srcId);
-      if (draggedAcc) {
-        const compatible = draggedAcc.isDisabled
-          ? acc.isDisabled && !acc.isCurrent
-          : acc.isCurrent || !acc.isDisabled;
-        if (!compatible) return;
-      }
-
-      let position: "before" | "after" = "after";
-      if (!acc.isCurrent) {
-        const rect = card.getBoundingClientRect();
-        position = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
-      }
-
-      // Optimistic visual update preserving pinned current account at index 0
-      if (draggedAcc) {
-        const rest = viewState.accounts.filter((a) => a.id !== srcId);
-        if (acc.isCurrent) {
-          const curIdx = rest.findIndex((a) => a.id === acc.id);
-          rest.splice(curIdx >= 0 ? curIdx + 1 : 0, 0, draggedAcc);
-        } else {
-          const tgtIdx = rest.findIndex((a) => a.id === acc.id);
-          if (tgtIdx >= 0) {
-            rest.splice(position === "before" ? tgtIdx : tgtIdx + 1, 0, draggedAcc);
-          }
-        }
-        viewState = { ...viewState, accounts: rest };
+      if (pendingRenderAfterDrag) {
+        pendingRenderAfterDrag = false;
         render();
       }
-
-      vscodeApi.postMessage({
-        type: "move-account-order",
-        draggedId: srcId,
-        targetId: acc.id,
-        position
-      });
     });
   }
 
@@ -3944,6 +4065,10 @@ function renderEnhanceTab(container: HTMLElement, s: SidebarViewState, isZh: boo
 }
 
 function render(): void {
+  if (draggingAccountId !== null) {
+    pendingRenderAfterDrag = true;
+    return;
+  }
   const root = document.getElementById("sidebar-root");
   if (!root) return;
   const activeEl = document.activeElement as HTMLInputElement | null;
