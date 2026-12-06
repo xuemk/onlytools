@@ -27,10 +27,19 @@ interface LsTrajectorySummary {
   stepCount?: number;
 }
 
+export interface LsStepErrorPayload {
+  userErrorMessage?: string;
+  shortError?: string;
+  fullError?: string;
+  modelErrorMessage?: string;
+  message?: string;
+  errorCode?: string | number;
+}
+
 export interface LsStepItem {
   type?: string;
   status?: string;
-  metadata?: { createdAt?: string };
+  metadata?: { createdAt?: string; error?: LsStepErrorPayload | string };
   userInput?: { userResponse?: string; items?: Array<{ text?: string }> };
   plannerResponse?: {
     response?: string;
@@ -38,6 +47,10 @@ export interface LsStepItem {
     thinking?: string;
     toolCalls?: Array<{ name?: string; argumentsJson?: string }>;
   };
+  errorMessage?:
+    | ({ error?: LsStepErrorPayload } & LsStepErrorPayload)
+    | string;
+  error?: LsStepErrorPayload | string;
   runCommand?: { commandLine?: string; cwd?: string };
   viewFile?: { absolutePath?: string };
   writeToFile?: { targetFile?: string };
@@ -764,6 +777,121 @@ function rankClaudeWarmupCandidate(label: string, modelId: string): number {
   return score;
 }
 
+export interface WarmupStepOutcome {
+  hasReply: boolean;
+  anyActive: boolean;
+  errorText: string | null;
+  settledWithoutReply: boolean;
+}
+
+function readStepErrorPayloadText(raw: unknown): string | null {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    const clean = raw.trim();
+    return clean ? clean.slice(0, 260) : null;
+  }
+  if (typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.error && typeof obj.error === "object") {
+    const nested = readStepErrorPayloadText(obj.error);
+    if (nested) return nested;
+  } else if (typeof obj.error === "string" && obj.error.trim()) {
+    return obj.error.trim().slice(0, 260);
+  }
+  for (const key of [
+    "userErrorMessage",
+    "shortError",
+    "modelErrorMessage",
+    "fullError",
+    "message"
+  ]) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim().slice(0, 260);
+    }
+  }
+  return null;
+}
+
+export function extractStepErrorText(step: LsStepItem): string | null {
+  for (const candidate of [step.errorMessage, step.error, step.metadata?.error]) {
+    const text = readStepErrorPayloadText(candidate);
+    if (text) return text;
+  }
+  if (/ERROR_MESSAGE/i.test(step.type || "") || /ERROR|FAILED/i.test(step.status || "")) {
+    return (step.status || step.type || "step_error").slice(0, 260);
+  }
+  return null;
+}
+
+/**
+ * Evaluates LanguageServer trajectory steps strictly so error steps or empty terminations
+ * never count as a completed model reply during quota warmup.
+ */
+export function inspectWarmupStepOutcome(steps: LsStepItem[]): WarmupStepOutcome {
+  const hasReply = steps.some((st) =>
+    Boolean(
+      st?.plannerResponse?.response?.trim() ||
+        st?.plannerResponse?.modifiedResponse?.trim() ||
+        st?.plannerResponse?.thinking?.trim()
+    )
+  );
+  const anyActive = steps.some((st) =>
+    /RUNNING|PENDING|IN_PROGRESS/i.test(st?.status || "")
+  );
+  let errorText: string | null = null;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const msg = extractStepErrorText(steps[i]);
+    if (msg) {
+      errorText = msg;
+      break;
+    }
+  }
+  const settledWithoutReply = !hasReply && !anyActive && steps.length >= 2;
+  return { hasReply, anyActive, errorText, settledWithoutReply };
+}
+
+export function isAccountRestrictionErrorMessage(message: string): {
+  restricted: boolean;
+  kind?: "tos-disabled" | "verification-required" | "permission-denied";
+  zhLabel?: string;
+  enLabel?: string;
+} {
+  const msg = String(message || "");
+  if (!msg) {
+    return { restricted: false };
+  }
+  if (
+    /violation of terms of service|service has been disabled|submit an appeal|tos_violation/i.test(
+      msg
+    )
+  ) {
+    return {
+      restricted: true,
+      kind: "tos-disabled",
+      zhLabel: "账号已被停用（违反服务条款 403 ToS）",
+      enLabel: "Account disabled (403 Terms of Service)"
+    };
+  }
+  if (/verify your account|validation_required|not eligible for antigravity/i.test(msg)) {
+    return {
+      restricted: true,
+      kind: "verification-required",
+      zhLabel: "需完成 Google 账号安全验证 (VALIDATION_REQUIRED)",
+      enLabel: "Google account verification required"
+    };
+  }
+  if (/permissiondenied|permission_denied|http\s*403|\b403\b|forbidden/i.test(msg)) {
+    return {
+      restricted: true,
+      kind: "permission-denied",
+      zhLabel: "账号无权限或已被限制 (403)",
+      enLabel: "Account permission denied (403)"
+    };
+  }
+  return { restricted: false };
+}
+
 export function planAccountWarmupModels(params: {
   clientModelConfigs: LsClientModelConfigItem[];
   storedAccount?: StoredAccountRecord;
@@ -1364,6 +1492,7 @@ export class SessionService {
 
         const stepDeadline = Date.now() + stepTimeoutMs;
         let firstReplyAt = 0;
+        let stepError: string | null = null;
         while (Date.now() < stepDeadline) {
           if (params.shouldCancel?.()) {
             throw new Error("warmup_cancelled");
@@ -1378,28 +1507,33 @@ export class SessionService {
             )
             .catch(() => ({ steps: [] as LsStepItem[] }));
           const steps = stepsRes.steps || [];
-          const hasReply = steps.some((st) =>
-            Boolean(
-              st?.plannerResponse?.response ||
-                st?.plannerResponse?.modifiedResponse ||
-                st?.plannerResponse?.thinking
-            )
-          );
-          const anyActive = steps.some((st) =>
-            /RUNNING|PENDING|IN_PROGRESS/i.test(st?.status || "")
-          );
-          const allSettled = steps.length >= 2 && !anyActive;
-          if (hasReply && firstReplyAt === 0) {
+          const outcome = inspectWarmupStepOutcome(steps);
+          if (outcome.hasReply && firstReplyAt === 0) {
             firstReplyAt = Date.now();
           }
+          if (outcome.errorText && !outcome.hasReply) {
+            stepError = outcome.errorText;
+            break;
+          }
           if (
-            (hasReply && !anyActive) ||
-            allSettled ||
-            (hasReply && Date.now() - firstReplyAt >= Math.min(2_500, pollIntervalMs * 4))
+            outcome.hasReply &&
+            (!outcome.anyActive ||
+              Date.now() - firstReplyAt >= Math.min(2_500, pollIntervalMs * 4))
           ) {
             completedTurn = true;
             break;
           }
+          if (outcome.settledWithoutReply) {
+            stepError = "warmup_no_model_reply";
+            break;
+          }
+        }
+
+        if (stepError) {
+          throw new Error(`${target.bucket}_warmup_failed: ${stepError}`);
+        }
+        if (!completedTurn) {
+          throw new Error(`${target.bucket}_warmup_timeout: no model reply`);
         }
 
         triggeredBuckets.push(target.bucket);

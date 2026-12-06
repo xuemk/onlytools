@@ -43,6 +43,7 @@ import { DashboardService } from "./modules/dashboard/dashboardService";
 import { RulesManager } from "./modules/rules/rulesManager";
 import {
   getAccountWarmupStatus,
+  isAccountRestrictionErrorMessage,
   isSessionInWorkspaces,
   SessionScope,
   SessionService
@@ -2180,9 +2181,24 @@ class OnlyToolsController implements vscode.Disposable {
           if (msg === "warmup_cancelled" || this.warmupCancelRequested) {
             break;
           }
-          failed++;
-          errors.push(`${acc.email}: ${msg}`);
-          this.output.appendLine(`[warmup] Failed for ${acc.email}: ${msg}`);
+          const restrictedInfo = isAccountRestrictionErrorMessage(msg);
+          if (restrictedInfo.restricted) {
+            const friendly = isZh
+              ? (restrictedInfo.zhLabel || "账号受限/已停用 (403)")
+              : (restrictedInfo.enLabel || "Account restricted/disabled (403)");
+            this.accountStore.updateQuotaSnapshot(acc.id, {
+              isForbidden: true,
+              forbiddenReason: friendly,
+              quotaError: friendly
+            });
+            failed++;
+            errors.push(`${acc.email}: ${friendly}`);
+            this.output.appendLine(`[warmup] Account restricted for ${acc.email}: ${msg}`);
+          } else {
+            failed++;
+            errors.push(`${acc.email}: ${msg}`);
+            this.output.appendLine(`[warmup] Failed for ${acc.email}: ${msg}`);
+          }
         } finally {
           this.switchingAccountId = null;
         }

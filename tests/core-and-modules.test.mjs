@@ -3266,6 +3266,120 @@ test("26. Auth restriction diagnosis (VALIDATION_REQUIRED), login-gate reconnect
   assert.ok(extSrc.includes('"auth-restricted"'));
 });
 
+test("27. Warmup rejects 403 Terms of Service / empty error steps & marks account restricted", async () => {
+  const nowMs = Date.parse("2026-12-06T12:00:00Z");
+  const rollingIso = new Date(nowMs + 5 * 3600 * 1000).toISOString();
+
+  // 27A: inspectWarmupStepOutcome & isAccountRestrictionErrorMessage
+  const tosMsg =
+    "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.";
+  const errorSteps = [
+    { type: "CORTEX_STEP_TYPE_USER_INPUT", status: "CORTEX_STEP_STATUS_DONE", userInput: { userResponse: "hi" } },
+    {
+      type: "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+      status: "CORTEX_STEP_STATUS_DONE",
+      errorMessage: { error: { userErrorMessage: tosMsg, errorCode: 403 } }
+    }
+  ];
+  const errOutcome = mod.inspectWarmupStepOutcome(errorSteps);
+  assert.equal(errOutcome.hasReply, false);
+  assert.equal(errOutcome.anyActive, false);
+  assert.ok(errOutcome.errorText?.includes("Terms of Service"));
+
+  const restrTos = mod.isAccountRestrictionErrorMessage(errOutcome.errorText || "");
+  assert.equal(restrTos.restricted, true);
+  assert.equal(restrTos.kind, "tos-disabled");
+
+  const okSteps = [
+    { type: "CORTEX_STEP_TYPE_USER_INPUT", status: "DONE", userInput: { userResponse: "hi" } },
+    { type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", status: "DONE", plannerResponse: { response: "1" } }
+  ];
+  const okOutcome = mod.inspectWarmupStepOutcome(okSteps);
+  assert.equal(okOutcome.hasReply, true);
+  assert.equal(okOutcome.errorText, null);
+
+  // 27B: warmupCurrentAccountViaNativeCascade throws on 403 ToS error step, stops before 2nd bucket, & cleans up
+  let sendCount = 0;
+  let deleteCount = 0;
+  let stepMode = "error";
+  const mockLs = {
+    discoverAllIdeEndpoints: async () => [
+      { pid: 9910, port: 49997, protocol: "http", csrfToken: "tok", persistentMode: true, isExtensionHostLs: true, commandLine: "agy.exe --hub" }
+    ],
+    callJsonRpc: async (method, body) => {
+      if (method === "GetUserStatus") {
+        return {
+          userStatus: {
+            email: "tosbanned@example.com",
+            userTier: { name: "Google AI Pro" },
+            cascadeModelConfigData: {
+              clientModelConfigs: [
+                { label: "Gemini 4 Hydrogen (Low)", modelOrAlias: { model: "MODEL_HYDROGEN" }, quotaInfo: { remainingFraction: 1, resetTime: rollingIso } },
+                { label: "Claude Sonnet 5.5 (Low)", modelOrAlias: { model: "MODEL_SONNET" }, quotaInfo: { remainingFraction: 1 } }
+              ]
+            }
+          }
+        };
+      }
+      if (method === "StartCascade") return { cascadeId: body.cascadeId };
+      if (method === "SendUserCascadeMessage") {
+        sendCount += 1;
+        return {};
+      }
+      if (method === "GetCascadeTrajectorySteps") {
+        if (stepMode === "error") return { steps: errorSteps };
+        return { steps: [{ type: "CORTEX_STEP_TYPE_USER_INPUT", status: "RUNNING" }] };
+      }
+      if (method === "DeleteCascadeTrajectory") {
+        deleteCount += 1;
+        return {};
+      }
+      return {};
+    }
+  };
+
+  const p27 = mod.resolveOnlyToolsPaths(path.join(testTmpRoot, "home-warmup-err"));
+  const svc27 = new mod.SessionService(p27, mockLs, { isAvailable: () => false }, createSilentOutput());
+
+  await assert.rejects(
+    () =>
+      svc27.warmupCurrentAccountViaNativeCascade({
+        expectedEmail: "tosbanned@example.com",
+        mode: "gc",
+        forceSendWhenTicking: true,
+        pollIntervalMs: 5,
+        stepTimeoutMs: 200,
+        nowMs
+      }),
+    /Terms of Service/i
+  );
+  assert.equal(sendCount, 1);
+  assert.equal(deleteCount, 1);
+
+  // 27C: warmupCurrentAccountViaNativeCascade rejects on timeout with no model reply (never false-positive!)
+  sendCount = 0;
+  deleteCount = 0;
+  stepMode = "pending";
+  await assert.rejects(
+    () =>
+      svc27.warmupCurrentAccountViaNativeCascade({
+        expectedEmail: "tosbanned@example.com",
+        mode: "gemini",
+        forceSendWhenTicking: true,
+        pollIntervalMs: 5,
+        stepTimeoutMs: 35,
+        nowMs
+      }),
+    /warmup_timeout/i
+  );
+  assert.equal(sendCount, 1);
+  assert.equal(deleteCount, 1);
+
+  // 27D: extension.ts persists restriction status from warmup failures
+  const extSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/extension.ts"), "utf8");
+  assert.ok(extSrc.includes("isAccountRestrictionErrorMessage"));
+});
+
 test.after(() => {
   fs.rmSync(testTmpRoot, { recursive: true, force: true });
 });
