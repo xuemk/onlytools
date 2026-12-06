@@ -639,6 +639,10 @@ const CSS_TEXT = `
 }
 .ot-action-btn {
   flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   height: 26px;
   border-radius: 7px;
   border: 1px solid var(--pt-border);
@@ -648,7 +652,12 @@ const CSS_TEXT = `
   font-weight: 500;
   cursor: pointer;
 }
-.ot-action-btn:hover { background: var(--pt-bg-hover); }
+.ot-action-btn:hover:not(:disabled) { background: var(--pt-bg-hover); }
+.ot-action-btn:disabled { opacity: 0.8; cursor: progress; }
+.ot-action-btn.done {
+  color: var(--pt-ok);
+  border-color: var(--pt-ok);
+}
 .ot-action-btn.primary {
   background: var(--pt-blue);
   color: #ffffff;
@@ -1287,6 +1296,10 @@ function bootstrap(): void {
   let detectedConversationId: string | null = null;
   let detectedNewChat = false;
   let lastReportedConvKey = "";
+  let localRefreshPending = false;
+  let lastPayloadRefreshing = false;
+  let refreshDoneUntil = 0;
+  let refreshDoneTimer: number | null = null;
 
   const detectActiveComposerConversation = (): {
     conversationId: string | null;
@@ -2337,14 +2350,30 @@ function bootstrap(): void {
       container.appendChild(swList);
     }
 
+    const isRefreshing = Boolean(payload.refreshingQuotas || localRefreshPending);
+    const isRefreshDone = !isRefreshing && Date.now() < refreshDoneUntil;
     const actions = el("div", { className: "ot-pop-actions" });
     const refBtn = el("button", {
-      className: "ot-action-btn",
-      text: isZh ? "刷新配额" : "Refresh"
+      className: isRefreshDone ? "ot-action-btn done" : "ot-action-btn"
     });
     refBtn.type = "button";
+    refBtn.disabled = isRefreshing;
+    if (isRefreshing) {
+      refBtn.append(
+        createSpinnerSvg("currentColor") as unknown as HTMLElement,
+        el("span", { text: isZh ? "刷新中…" : "Refreshing..." })
+      );
+    } else if (isRefreshDone) {
+      refBtn.appendChild(el("span", { text: isZh ? "✓ 已刷新" : "✓ Refreshed" }));
+    } else {
+      refBtn.appendChild(el("span", { text: isZh ? "刷新配额" : "Refresh" }));
+    }
     refBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      if (isRefreshing) return;
+      localRefreshPending = true;
+      refreshDoneUntil = 0;
+      renderPopover();
       emitHostAction({ type: "refresh-quotas" });
     });
 
@@ -2741,6 +2770,21 @@ function bootstrap(): void {
     version: VERSION,
     update(payload: ComposerOverlayPayload) {
       if (disposed) return;
+      const nextRefreshing = Boolean(payload.refreshingQuotas);
+      if (nextRefreshing) {
+        localRefreshPending = false;
+      } else if (lastPayloadRefreshing && !nextRefreshing) {
+        localRefreshPending = false;
+        refreshDoneUntil = Date.now() + 2000;
+        if (refreshDoneTimer !== null) {
+          window.clearTimeout(refreshDoneTimer);
+        }
+        refreshDoneTimer = window.setTimeout(() => {
+          refreshDoneTimer = null;
+          if (openPopover === "quota") renderPopover();
+        }, 2100);
+      }
+      lastPayloadRefreshing = nextRefreshing;
       currentPayload = payload;
       ensureMounted();
       renderStripContent();
@@ -2771,6 +2815,10 @@ function bootstrap(): void {
       if (mountRaf !== null) {
         window.cancelAnimationFrame(mountRaf);
         mountRaf = null;
+      }
+      if (refreshDoneTimer !== null) {
+        window.clearTimeout(refreshDoneTimer);
+        refreshDoneTimer = null;
       }
       window.clearInterval(heartbeat);
       observer.disconnect();

@@ -21,9 +21,11 @@ import {
   refreshGoogleAccessToken
 } from "./modules/accounts/oauthClient";
 import {
+  computeNextQuotaRefreshDelayMs,
   enrichQuotaGroupsWithModels,
   fetchAccountQuotaRemote,
   fetchActiveRuntimeQuotaFromLs,
+  hasStaleOrExpiredAccountQuota,
   mergeQuotaGroups,
   mergeRuntimeModels
 } from "./modules/accounts/quotaClient";
@@ -95,6 +97,11 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     await this.view.webview.postMessage({ type: "state", state });
   }
 
+  public postMessage(data: unknown): void {
+    if (!this.view) return;
+    void this.view.webview.postMessage(data);
+  }
+
   private buildHtml(webview: vscode.Webview): string {
     const nonce = randomBytes(16).toString("hex");
     const dashCssUri = webview.asWebviewUri(
@@ -148,11 +155,18 @@ class OnlyToolsController implements vscode.Disposable {
   private cdpIsNewChat = false;
   private inspectedConversationId: string | null = null;
   private switchingAccountId: string | null = null;
+  private refreshingAllQuotas = false;
+  private quotaRefreshProgress: { completed: number; total: number } | null = null;
+  private readonly refreshingAccountIds = new Set<string>();
+  private refreshAllPromise: Promise<void> | null = null;
+  private lastQuotaRefreshAt = 0;
+  private lastPostTurnQuotaRefreshAt = 0;
   private composerSwitchProgress: ComposerSwitchProgress | null = null;
   private switchProgressClearTimer: NodeJS.Timeout | undefined;
   private statusBanner: SidebarViewState["statusBanner"];
   private bannerTimer: NodeJS.Timeout | undefined;
   private bgRefreshTimer: NodeJS.Timeout | undefined;
+  private startupStaleRefreshTimer: NodeJS.Timeout | undefined;
   private dbWatcher: fs.FSWatcher | undefined;
   private dbWatchDebounce: NodeJS.Timeout | undefined;
   private tokenWatcher: fs.FSWatcher | undefined;
@@ -274,6 +288,18 @@ class OnlyToolsController implements vscode.Disposable {
         }
       }),
       vscode.window.onDidChangeWindowState((state) => {
+        const cfg = this.getConfigValues();
+        if (
+          state.focused &&
+          cfg.backgroundRefreshEnabled &&
+          hasStaleOrExpiredAccountQuota(
+            this.accountStore.getAccounts(),
+            Date.now(),
+            cfg.backgroundRefreshIntervalMinutes * 60_000
+          )
+        ) {
+          this.lastQuotaRefreshAt = 0;
+        }
         this.scheduleBackgroundRefresh();
         if (state.focused && !fs.existsSync(this.paths.ideAgyTokenFilePath)) {
           void this.maybeHealIsolatedToken("focus").then((r) => {
@@ -353,6 +379,31 @@ class OnlyToolsController implements vscode.Disposable {
       preferredPort: initCfg.composerDebugPort
     });
     this.composerBridge.start();
+
+    const initAccounts = this.accountStore.getAccounts();
+    const enabledInitAccounts = initAccounts.filter((a) => !a.isDisabled);
+    const hasStaleOnBoot = hasStaleOrExpiredAccountQuota(
+      initAccounts,
+      Date.now(),
+      initCfg.backgroundRefreshIntervalMinutes * 60_000
+    );
+    if (enabledInitAccounts.length === 0) {
+      this.lastQuotaRefreshAt = Date.now();
+    } else if (hasStaleOnBoot) {
+      this.lastQuotaRefreshAt = 0;
+      if (initCfg.backgroundRefreshEnabled) {
+        this.startupStaleRefreshTimer = setTimeout(() => {
+          if (this.getConfigValues().backgroundRefreshEnabled) {
+            void this.refreshAllQuotas({ trigger: "background" });
+          }
+        }, 2_500);
+      }
+    } else {
+      this.lastQuotaRefreshAt = Math.min(
+        ...enabledInitAccounts.map((a) => a.quotaUpdatedAt || 0)
+      );
+    }
+
     await this.refreshAllViews();
     this.scheduleBackgroundRefresh();
     void this.dashboardService.refreshFxRatesIfStale();
@@ -379,7 +430,7 @@ class OnlyToolsController implements vscode.Disposable {
     const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
     return {
       backgroundRefreshEnabled: cfg.get<boolean>("backgroundRefreshEnabled", true),
-      backgroundRefreshIntervalMinutes: Math.max(2, cfg.get<number>("backgroundRefreshIntervalMinutes", 7)),
+      backgroundRefreshIntervalMinutes: Math.max(1, cfg.get<number>("backgroundRefreshIntervalMinutes", 5)),
       autoSwitchEnabled: cfg.get<boolean>("autoSwitchEnabled", false),
       autoSwitchThresholdPercent: cfg.get<number>("autoSwitchThresholdPercent", 5),
       autoSwitchQuotaGroup: cfg.get<AutoSwitchQuotaGroup>("autoSwitchQuotaGroup", "any"),
@@ -418,7 +469,7 @@ class OnlyToolsController implements vscode.Disposable {
               ? `启动自动导入完成：新增 ${res.imported} 个，更新 ${res.updated} 个（桌面端零修改）`
               : `Startup auto-import done: ${res.imported} added, ${res.updated} updated`
           );
-          void this.refreshAllQuotas();
+          void this.refreshAllQuotas({ trigger: "post-import" });
         }
       }
     } catch (err) {
@@ -474,14 +525,67 @@ class OnlyToolsController implements vscode.Disposable {
               activeConversation: composerSnapshot,
               accounts,
               switchingAccountId: this.switchingAccountId,
-              switchProgress: this.composerSwitchProgress
+              switchProgress: this.composerSwitchProgress,
+              refreshingQuotas: this.refreshingAllQuotas
             }),
             { immediate: true }
           );
         }
 
-        await this.dashboardPanel.pushAccountsOnly(accounts);
+        await this.dashboardPanel.pushAccountsOnly(accounts, {
+          refreshingQuotas: this.refreshingAllQuotas,
+          refreshProgress: this.quotaRefreshProgress
+        });
       })().catch(() => undefined);
+    });
+  }
+
+  private pushQuotaRefreshUiPatch(): void {
+    const locale = this.getLocale();
+    const cfg = this.getConfigValues();
+    const accounts = this.accountStore.getAccounts();
+    const currentAccount = accounts.find((a) => a.isCurrent);
+    const selectedModels = this.getSelectedModels();
+    const refreshingIds = Array.from(this.refreshingAccountIds);
+
+    this.sidebarProvider.postMessage({
+      type: "accounts-patch",
+      accounts,
+      currentAccountId: this.accountStore.getCurrentAccountId(),
+      refreshingAllQuotas: this.refreshingAllQuotas,
+      refreshProgress: this.quotaRefreshProgress,
+      refreshingAccountIds: refreshingIds,
+      statusBanner: this.statusBanner
+    });
+
+    this.statusBar.updateQuota({
+      locale,
+      currentAccount,
+      selectedModelName: currentAccount ? selectedModels[currentAccount.id] : undefined
+    });
+
+    if (this.composerBridge.isConnected()) {
+      const composerSnapshot = this.getActiveConversationSnapshot(undefined, false, {
+        preferCdp: true
+      });
+      this.composerBridge.updatePayload(
+        buildComposerOverlayPayload({
+          locale,
+          currency: cfg.currency,
+          fxRates: this.dashboardService.getFxRates(),
+          activeConversation: composerSnapshot,
+          accounts,
+          switchingAccountId: this.switchingAccountId,
+          switchProgress: this.composerSwitchProgress,
+          refreshingQuotas: this.refreshingAllQuotas
+        }),
+        { immediate: true }
+      );
+    }
+
+    void this.dashboardPanel.pushAccountsOnly(accounts, {
+      refreshingQuotas: this.refreshingAllQuotas,
+      refreshProgress: this.quotaRefreshProgress
     });
   }
 
@@ -661,6 +765,11 @@ class OnlyToolsController implements vscode.Disposable {
       lsEndpointSummary: lsEndpoint ? `PID ${lsEndpoint.pid} (${lsEndpoint.protocol}:${lsEndpoint.port})` : "Offline",
       currentAccountId: this.accountStore.getCurrentAccountId(),
       switchingAccountId: this.switchingAccountId,
+      refreshingAllQuotas: this.refreshingAllQuotas,
+      refreshProgress: this.quotaRefreshProgress,
+      refreshingAccountIds: Array.from(this.refreshingAccountIds),
+      backgroundRefreshEnabled: cfg.backgroundRefreshEnabled,
+      backgroundRefreshIntervalMinutes: cfg.backgroundRefreshIntervalMinutes,
       autoSwitchEnabled: cfg.autoSwitchEnabled,
       autoSwitchThresholdPercent: cfg.autoSwitchThresholdPercent,
       autoSwitchQuotaGroup: cfg.autoSwitchQuotaGroup,
@@ -714,7 +823,8 @@ class OnlyToolsController implements vscode.Disposable {
         activeConversation: composerSnapshot,
         accounts,
         switchingAccountId: this.switchingAccountId,
-        switchProgress: this.composerSwitchProgress
+        switchProgress: this.composerSwitchProgress,
+        refreshingQuotas: this.refreshingAllQuotas
       }),
       { immediate: Boolean(this.composerSwitchProgress) }
     );
@@ -748,7 +858,8 @@ class OnlyToolsController implements vscode.Disposable {
           activeConversation: composerSnapshot,
           accounts,
           switchingAccountId: this.switchingAccountId,
-          switchProgress: this.composerSwitchProgress
+          switchProgress: this.composerSwitchProgress,
+          refreshingQuotas: this.refreshingAllQuotas
         }),
         { immediate: true }
       );
@@ -909,65 +1020,226 @@ class OnlyToolsController implements vscode.Disposable {
     }
   }
 
-  private async refreshAllQuotas(): Promise<void> {
-    const accounts = this.accountStore.getAccounts().filter((a) => !a.isDisabled);
-    const concurrency = 2;
-    let idx = 0;
+  private async handleRefreshSingleAccount(accountId: string): Promise<void> {
+    if (this.refreshingAccountIds.has(accountId)) {
+      return;
+    }
+    const acc = this.accountStore.getAccountById(accountId);
+    if (!acc) return;
 
-    const worker = async () => {
-      while (idx < accounts.length) {
-        const cur = accounts[idx++];
-        try {
-          await this.refreshSingleAccountQuota(cur.id);
-        } catch (err) {
-          this.accountStore.updateQuotaSnapshot(cur.id, {
-            quotaError: err instanceof Error ? err.message : String(err)
-          });
+    const isZh = this.isZh();
+    this.refreshingAccountIds.add(accountId);
+    this.pushQuotaRefreshUiPatch();
+    try {
+      await this.refreshSingleAccountQuota(accountId);
+      const updated = this.accountStore.getAccountById(accountId);
+      if (updated?.quotaError || updated?.isForbidden) {
+        this.setBanner(
+          "error",
+          isZh
+            ? `刷新 ${acc.email} 完成，但存在异常：${updated.forbiddenReason || updated.quotaError}`
+            : `Refreshed ${acc.email} with error: ${updated.forbiddenReason || updated.quotaError}`,
+          { skipRefresh: true }
+        );
+      } else {
+        this.setBanner(
+          "success",
+          isZh ? `✓ 已刷新 ${acc.email} 最新额度` : `✓ Refreshed ${acc.email} quota`,
+          { skipRefresh: true }
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.accountStore.updateQuotaSnapshot(accountId, { quotaError: msg });
+      this.setBanner(
+        "error",
+        isZh ? `刷新 ${acc.email} 失败：${msg}` : `Failed to refresh ${acc.email}: ${msg}`,
+        { skipRefresh: true }
+      );
+    } finally {
+      this.refreshingAccountIds.delete(accountId);
+      this.pushQuotaRefreshUiPatch();
+      await this.refreshAllViews();
+    }
+  }
+
+  private async maybeRefreshCurrentAccountAfterTurn(): Promise<void> {
+    const cfg = this.getConfigValues();
+    if (
+      !cfg.backgroundRefreshEnabled ||
+      this.refreshingAllQuotas ||
+      this.hotSwitchService.isSwitching() ||
+      this.agyIsolation.isSwitching() ||
+      this.switchingAccountId
+    ) {
+      return;
+    }
+    const now = Date.now();
+    if (now - this.lastPostTurnQuotaRefreshAt < 30_000) {
+      return;
+    }
+    const current = this.accountStore.getAccounts().find((a) => a.isCurrent && !a.isDisabled);
+    if (!current || this.refreshingAccountIds.has(current.id)) {
+      return;
+    }
+    this.lastPostTurnQuotaRefreshAt = now;
+    try {
+      await this.refreshSingleAccountQuota(current.id);
+      this.pushQuotaRefreshUiPatch();
+    } catch {
+      // Non-fatal silent post-turn refresh
+    }
+  }
+
+  private async refreshAllQuotas(opts?: {
+    trigger?: "manual" | "background" | "post-import";
+  }): Promise<void> {
+    const trigger = opts?.trigger ?? "manual";
+    const isZh = this.isZh();
+    if (this.refreshAllPromise) {
+      if (trigger === "manual") {
+        const done = this.quotaRefreshProgress?.completed ?? 0;
+        const tot = this.quotaRefreshProgress?.total ?? 0;
+        this.setBanner(
+          "info",
+          isZh
+            ? `正在刷新全部账号额度 (${done}/${tot})…`
+            : `Refreshing quotas (${done}/${tot})...`,
+          { skipRefresh: true }
+        );
+        this.pushQuotaRefreshUiPatch();
+      }
+      return this.refreshAllPromise;
+    }
+
+    const accounts = this.accountStore.getAccounts().filter((a) => !a.isDisabled);
+    if (accounts.length === 0) {
+      this.lastQuotaRefreshAt = Date.now();
+      if (trigger === "manual") {
+        this.setBanner(
+          "info",
+          isZh ? "暂无可刷新的启用账号。" : "No enabled accounts to refresh."
+        );
+      }
+      return;
+    }
+
+    const run = (async () => {
+      const concurrency = 3;
+      let idx = 0;
+      let completed = 0;
+      let succeeded = 0;
+      let failed = 0;
+
+      this.refreshingAllQuotas = true;
+      this.quotaRefreshProgress = { completed: 0, total: accounts.length };
+      this.refreshingAccountIds.clear();
+      this.pushQuotaRefreshUiPatch();
+
+      const worker = async () => {
+        while (idx < accounts.length) {
+          const cur = accounts[idx++];
+          this.refreshingAccountIds.add(cur.id);
+          this.pushQuotaRefreshUiPatch();
+          try {
+            await this.refreshSingleAccountQuota(cur.id);
+            const after = this.accountStore.getAccountById(cur.id);
+            if (after?.quotaError && !after?.isForbidden) {
+              failed++;
+            } else {
+              succeeded++;
+            }
+          } catch (err) {
+            failed++;
+            this.accountStore.updateQuotaSnapshot(cur.id, {
+              quotaError: err instanceof Error ? err.message : String(err)
+            });
+          } finally {
+            this.refreshingAccountIds.delete(cur.id);
+            completed++;
+            this.quotaRefreshProgress = { completed, total: accounts.length };
+            this.pushQuotaRefreshUiPatch();
+          }
+        }
+      };
+
+      try {
+        await Promise.all(Array.from({ length: Math.min(concurrency, accounts.length) }, worker));
+      } finally {
+        this.lastQuotaRefreshAt = Date.now();
+        this.refreshingAllQuotas = false;
+        this.quotaRefreshProgress = null;
+        this.refreshingAccountIds.clear();
+        this.refreshAllPromise = null;
+      }
+
+      if (trigger === "manual") {
+        if (failed === 0) {
+          this.setBanner(
+            "success",
+            isZh
+              ? `✓ 已刷新 ${succeeded}/${accounts.length} 个账号最新额度`
+              : `✓ Refreshed ${succeeded}/${accounts.length} account quotas`,
+            { skipRefresh: true }
+          );
+        } else {
+          this.setBanner(
+            "info",
+            isZh
+              ? `已刷新 ${accounts.length} 个账号（成功 ${succeeded}，异常 ${failed}）`
+              : `Refreshed ${accounts.length} accounts (${succeeded} ok, ${failed} error)`,
+            { skipRefresh: true }
+          );
         }
       }
-    };
 
-    await Promise.all(Array.from({ length: Math.min(concurrency, accounts.length) }, worker));
-    await this.refreshAllViews();
+      this.pushQuotaRefreshUiPatch();
+      await this.refreshAllViews();
 
-    const cfg = this.getConfigValues();
-    const isoStatus = await this.agyIsolation.getStatus().catch(() => null);
-    if (isoStatus?.isIde290) {
-      if (isoStatus.configEnabled) {
+      const cfg = this.getConfigValues();
+      const isoStatus = await this.agyIsolation.getStatus().catch(() => null);
+      if (isoStatus?.isIde290) {
+        if (isoStatus.configEnabled) {
+          const autoRes = await this.hotSwitchService.maybeAutoSwitchOnLowQuota({
+            enabled: cfg.autoSwitchEnabled,
+            thresholdPercent: cfg.autoSwitchThresholdPercent,
+            group: cfg.autoSwitchQuotaGroup,
+            isZh: this.isZh(),
+            performSwitch: async (accountId) => {
+              const res = await this.agyIsolation.switchAccountIsolated(accountId);
+              if (
+                (res.method === "in-place-sync" || res.method === "hub-restart") &&
+                this.composerBridge.isConnected()
+              ) {
+                await this.composerBridge.refreshJetskiModels(res.email).catch(() => undefined);
+              }
+              return {
+                switched: res.method === "in-place-sync" || res.method === "hub-restart",
+                email: res.email
+              };
+            }
+          });
+          if (autoRes?.switched) {
+            await this.refreshAllViews();
+          }
+        }
+      } else {
         const autoRes = await this.hotSwitchService.maybeAutoSwitchOnLowQuota({
           enabled: cfg.autoSwitchEnabled,
           thresholdPercent: cfg.autoSwitchThresholdPercent,
           group: cfg.autoSwitchQuotaGroup,
-          isZh: this.isZh(),
-          performSwitch: async (accountId) => {
-            const res = await this.agyIsolation.switchAccountIsolated(accountId);
-            if (
-              (res.method === "in-place-sync" || res.method === "hub-restart") &&
-              this.composerBridge.isConnected()
-            ) {
-              await this.composerBridge.refreshJetskiModels(res.email).catch(() => undefined);
-            }
-            return {
-              switched: res.method === "in-place-sync" || res.method === "hub-restart",
-              email: res.email
-            };
-          }
+          isZh: this.isZh()
         });
         if (autoRes?.switched) {
           await this.refreshAllViews();
         }
       }
-    } else {
-      const autoRes = await this.hotSwitchService.maybeAutoSwitchOnLowQuota({
-        enabled: cfg.autoSwitchEnabled,
-        thresholdPercent: cfg.autoSwitchThresholdPercent,
-        group: cfg.autoSwitchQuotaGroup,
-        isZh: this.isZh()
-      });
-      if (autoRes?.switched) {
-        await this.refreshAllViews();
-      }
-    }
+
+      this.scheduleBackgroundRefresh();
+    })();
+
+    this.refreshAllPromise = run;
+    return run;
   }
 
   private scheduleBackgroundRefresh(): void {
@@ -975,14 +1247,16 @@ class OnlyToolsController implements vscode.Disposable {
     const cfg = this.getConfigValues();
     if (!cfg.backgroundRefreshEnabled) return;
 
-    const baseMs = cfg.backgroundRefreshIntervalMinutes * 60_000;
-    const focusMult = vscode.window.state.focused ? 1 : 3;
-    const jitter = 0.8 + Math.random() * 0.4;
-    const delayMs = Math.round(baseMs * focusMult * jitter);
+    const delayMs = computeNextQuotaRefreshDelayMs({
+      intervalMinutes: cfg.backgroundRefreshIntervalMinutes,
+      lastRefreshAtMs: this.lastQuotaRefreshAt,
+      nowMs: Date.now(),
+      focused: vscode.window.state.focused
+    });
 
     this.bgRefreshTimer = setTimeout(async () => {
       try {
-        await this.refreshAllQuotas();
+        await this.refreshAllQuotas({ trigger: "background" });
       } finally {
         this.scheduleBackgroundRefresh();
       }
@@ -1039,6 +1313,7 @@ class OnlyToolsController implements vscode.Disposable {
       if (nextStamp && nextStamp !== this.lastIdeDbStamp) {
         this.lastIdeDbStamp = nextStamp;
         void this.refreshAllViews();
+        void this.maybeRefreshCurrentAccountAfterTurn();
       }
     }, 5_000);
   }
@@ -1322,7 +1597,7 @@ class OnlyToolsController implements vscode.Disposable {
         : `Read-only import done: ${res.imported} added, ${res.updated} updated`
     );
     await this.refreshAllViews();
-    void this.refreshAllQuotas();
+    void this.refreshAllQuotas({ trigger: "post-import" });
   }
 
   private async handleEnableIdeIsolation(): Promise<void> {
@@ -2026,7 +2301,7 @@ class OnlyToolsController implements vscode.Disposable {
     if (action.type === "switch-account") {
       await this.handleHotSwitch(action.accountId);
     } else if (action.type === "refresh-quotas") {
-      await this.refreshAllQuotas();
+      await this.refreshAllQuotas({ trigger: "manual" });
     } else if (action.type === "refresh-telemetry") {
       await this.refreshCurrentAccountLive();
       await this.refreshAllViews();
@@ -2129,16 +2404,34 @@ class OnlyToolsController implements vscode.Disposable {
         await this.handleImportDesktop();
         break;
       case "refresh-all-quotas":
-        await this.refreshAllQuotas();
+        await this.refreshAllQuotas({ trigger: "manual" });
         break;
       case "refresh-quota":
         if (typeof msg.accountId === "string") {
-          await this.refreshSingleAccountQuota(msg.accountId).catch((e) =>
-            this.setBanner("error", e instanceof Error ? e.message : String(e))
-          );
-          await this.refreshAllViews();
+          await this.handleRefreshSingleAccount(msg.accountId);
         }
         break;
+      case "update-refresh-settings": {
+        const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
+        if (typeof msg.enabled === "boolean") {
+          await cfg.update(
+            "backgroundRefreshEnabled",
+            msg.enabled,
+            vscode.ConfigurationTarget.Global
+          );
+        }
+        if (typeof msg.intervalMinutes === "number" && Number.isFinite(msg.intervalMinutes)) {
+          const clamped = Math.max(1, Math.min(1440, Math.round(msg.intervalMinutes)));
+          await cfg.update(
+            "backgroundRefreshIntervalMinutes",
+            clamped,
+            vscode.ConfigurationTarget.Global
+          );
+        }
+        this.scheduleBackgroundRefresh();
+        await this.refreshAllViews();
+        break;
+      }
       case "switch-account":
         if (typeof msg.accountId === "string") {
           await this.handleHotSwitch(msg.accountId);
@@ -2380,7 +2673,7 @@ class OnlyToolsController implements vscode.Disposable {
     reg("onlytools.switchAccount", (id?: unknown) =>
       this.handleHotSwitch(typeof id === "string" ? id : undefined)
     );
-    reg("onlytools.refreshQuotas", () => this.refreshAllQuotas());
+    reg("onlytools.refreshQuotas", () => this.refreshAllQuotas({ trigger: "manual" }));
     reg("onlytools.pickQuotaModel", async () => {
       const current = this.accountStore.getAccounts().find((a) => a.isCurrent);
       if (!current || current.models.length === 0) return;
@@ -2434,6 +2727,7 @@ class OnlyToolsController implements vscode.Disposable {
     if (this.bannerTimer) clearTimeout(this.bannerTimer);
     if (this.switchProgressClearTimer) clearTimeout(this.switchProgressClearTimer);
     if (this.bgRefreshTimer) clearTimeout(this.bgRefreshTimer);
+    if (this.startupStaleRefreshTimer) clearTimeout(this.startupStaleRefreshTimer);
     if (this.dbWatchDebounce) clearTimeout(this.dbWatchDebounce);
     if (this.tokenWatchDebounce) clearTimeout(this.tokenWatchDebounce);
     if (this.telemetryPollTimer) clearInterval(this.telemetryPollTimer);

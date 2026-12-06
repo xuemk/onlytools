@@ -56,6 +56,8 @@ export interface DashboardRendererHost {
   onForkSession: (conversationId: string) => void;
   onExportSession: (conversationId: string) => void;
   onRefreshQuotas: () => void;
+  refreshingQuotas?: boolean;
+  refreshProgress?: { completed: number; total: number } | null;
   onCopyText: (text: string) => void;
   onOpenStandalone?: () => void;
   renderLiveSession?: (container: HTMLElement) => void;
@@ -1310,11 +1312,44 @@ function renderQuotaTab(
   const card = el("section", { className: "dash-card" });
   const accounts: DashboardAccountQuotaSummary[] = s.accounts || [];
 
-  const refreshBtn = el("button", {
-    className: "primary-btn",
-    text: isZh ? "刷新全部额度" : "Refresh All Quotas"
+  const isRefreshing = Boolean(host.refreshingQuotas);
+  const prog = host.refreshProgress;
+  const refreshText = isRefreshing
+    ? prog && prog.total > 0
+      ? isZh
+        ? `刷新中 (${prog.completed}/${prog.total})`
+        : `Refreshing (${prog.completed}/${prog.total})`
+      : isZh
+        ? "刷新中…"
+        : "Refreshing..."
+    : isZh
+      ? "刷新全部额度"
+      : "Refresh All Quotas";
+
+  const refreshIco = svgEl("svg", {
+    width: 13,
+    height: 13,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    "stroke-width": 2.2,
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    class: "dash-refresh-ico",
+    "aria-hidden": "true"
   });
-  refreshBtn.addEventListener("click", () => host.onRefreshQuotas());
+  refreshIco.appendChild(svgEl("path", { d: "M21 12a9 9 0 1 1-2.64-6.36" }));
+  refreshIco.appendChild(svgEl("polyline", { points: "21 3 21 9 15 9" }));
+
+  const refreshBtn = el("button", {
+    className: isRefreshing ? "primary-btn is-refreshing" : "primary-btn"
+  });
+  refreshBtn.type = "button";
+  refreshBtn.disabled = isRefreshing;
+  refreshBtn.append(refreshIco, el("span", { text: refreshText }));
+  refreshBtn.addEventListener("click", () => {
+    if (!isRefreshing) host.onRefreshQuotas();
+  });
 
   card.appendChild(
     el("div", { className: "dash-card-head" }, [

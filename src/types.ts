@@ -447,6 +447,7 @@ export interface DashboardAccountQuotaSummary {
   tier?: string;
   isCurrent: boolean;
   isDisabled?: boolean;
+  quotaUpdatedAt?: number;
   quotaError?: string;
   quotaGroups: QuotaGroupSummary[];
 }
@@ -592,6 +593,7 @@ export interface ComposerOverlayPayload {
   switchableAccounts: ComposerOverlayAccountSummary[];
   switchingAccountId?: string | null;
   switchProgress?: ComposerSwitchProgress | null;
+  refreshingQuotas?: boolean;
   updatedAt: number;
 }
 
@@ -604,6 +606,11 @@ export interface SidebarViewState {
   lsEndpointSummary: string;
   currentAccountId?: string | null;
   switchingAccountId?: string | null;
+  refreshingAllQuotas?: boolean;
+  refreshProgress?: { completed: number; total: number } | null;
+  refreshingAccountIds?: string[];
+  backgroundRefreshEnabled?: boolean;
+  backgroundRefreshIntervalMinutes?: number;
   autoSwitchEnabled: boolean;
   autoSwitchThresholdPercent: number;
   autoSwitchQuotaGroup: AutoSwitchQuotaGroup;

@@ -63,6 +63,24 @@ let inlineDashboardFetchedAt = 0;
 let lastTelemetryConvKey = "";
 const inlineDashboardState: DashboardRendererState = createDefaultDashboardState();
 
+let pendingRefreshAll = false;
+const pendingRefreshAccountIds = new Set<string>();
+let wasRefreshingAll = false;
+let justRefreshedAllUntil = 0;
+let refreshFeedbackTimer: number | undefined;
+const lastQuotaUpdatedByAcc = new Map<string, number>();
+const justRefreshedAccUntil = new Map<string, number>();
+
+function scheduleFeedbackRerender(delayMs: number): void {
+  if (refreshFeedbackTimer !== undefined) {
+    window.clearTimeout(refreshFeedbackTimer);
+  }
+  refreshFeedbackTimer = window.setTimeout(() => {
+    refreshFeedbackTimer = undefined;
+    render();
+  }, delayMs);
+}
+
 function requestInlineDashboard(opts?: { range?: DashboardTimeRange; currency?: string }): void {
   inlineDashboardProgress = { scanned: 0, total: 0, done: false };
   vscodeApi.postMessage({
@@ -300,6 +318,48 @@ function createClockSvg(): SVGSVGElement {
   );
 }
 
+function createRefreshSvg(className = "refresh-ico"): SVGSVGElement {
+  return svgEl(
+    "svg",
+    {
+      width: 12,
+      height: 12,
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": 2.2,
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      class: className,
+      "aria-hidden": "true"
+    },
+    [
+      svgEl("path", { d: "M21 12a9 9 0 1 1-2.64-6.36" }),
+      svgEl("polyline", { points: "21 3 21 9 15 9" })
+    ]
+  );
+}
+
+function formatRelativeUpdated(tsMs: number | undefined, isZh: boolean): string {
+  if (!tsMs || tsMs <= 0) {
+    return isZh ? "未刷新" : "Never";
+  }
+  const diffMs = Math.max(0, Date.now() - tsMs);
+  if (diffMs < 60_000) {
+    return isZh ? "刚刚" : "just now";
+  }
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 60) {
+    return isZh ? `${mins}分钟前` : `${mins}m ago`;
+  }
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) {
+    return isZh ? `${hours}小时前` : `${hours}h ago`;
+  }
+  const days = Math.floor(hours / 24);
+  return isZh ? `${days}天前` : `${days}d ago`;
+}
+
 function barTone(pct: number): "high" | "med" | "low" {
   if (pct >= 50) return "high";
   if (pct >= 15) return "med";
@@ -442,6 +502,60 @@ function renderSettingsDrawer(s: SidebarViewState, isZh: boolean): HTMLElement {
     drawer.appendChild(isoSection);
     drawer.appendChild(el("div", { className: "drawer-divider" }));
   }
+
+  const refreshEnabled = s.backgroundRefreshEnabled ?? true;
+  const refreshIntervalMin = Math.max(1, Math.round(s.backgroundRefreshIntervalMinutes ?? 5));
+
+  const bgSection = el("div", { className: "drawer-section" });
+  const bgHead = el("div", { className: "field-row" });
+  bgHead.appendChild(
+    el("span", { text: isZh ? "后台自动刷新额度" : "Background Quota Refresh" })
+  );
+  const bgSwitch = createToggleSwitch(
+    refreshEnabled,
+    (enabled) => {
+      vscodeApi.postMessage({
+        type: "update-refresh-settings",
+        enabled,
+        intervalMinutes: refreshIntervalMin
+      });
+    },
+    isZh ? "后台自动刷新额度" : "Background Quota Refresh"
+  );
+  bgHead.appendChild(bgSwitch.root);
+  bgSection.appendChild(bgHead);
+
+  const bgRow = el("div", { className: "field-row" });
+  bgRow.appendChild(
+    el("span", {
+      className: "muted",
+      text: isZh ? "聚焦刷新间隔（切窗不重置）" : "Focused interval"
+    })
+  );
+  const intSelect = el("select", { className: "ui-select" });
+  const presetMinutes = Array.from(new Set([1, 3, 5, 10, 15, 30, refreshIntervalMin])).sort(
+    (a, b) => a - b
+  );
+  for (const mins of presetMinutes) {
+    const opt = el("option", {
+      text: isZh ? `${mins} 分钟` : `${mins} min`
+    });
+    opt.value = String(mins);
+    if (mins === refreshIntervalMin) opt.selected = true;
+    intSelect.appendChild(opt);
+  }
+  intSelect.disabled = !refreshEnabled;
+  intSelect.addEventListener("change", () => {
+    vscodeApi.postMessage({
+      type: "update-refresh-settings",
+      enabled: refreshEnabled,
+      intervalMinutes: Number(intSelect.value)
+    });
+  });
+  bgRow.appendChild(intSelect);
+  bgSection.appendChild(bgRow);
+  drawer.appendChild(bgSection);
+  drawer.appendChild(el("div", { className: "drawer-divider" }));
 
   const autoSection = el("div", { className: "drawer-section" });
   const autoHead = el("div", { className: "field-row" });
@@ -729,14 +843,46 @@ function renderAccountsTab(container: HTMLElement, s: SidebarViewState, isZh: bo
   });
   importBtn.addEventListener("click", () => vscodeApi.postMessage({ type: "import-desktop" }));
 
+  const isRefreshingAll = Boolean(s.refreshingAllQuotas || pendingRefreshAll);
+  const isJustDoneAll = !isRefreshingAll && Date.now() < justRefreshedAllUntil;
+  const prog = s.refreshProgress;
+  const refreshLabel = isRefreshingAll
+    ? prog && prog.total > 0
+      ? isZh
+        ? `刷新中 ${prog.completed}/${prog.total}`
+        : `Refreshing ${prog.completed}/${prog.total}`
+      : isZh
+        ? "刷新中…"
+        : "Refreshing..."
+    : isJustDoneAll
+      ? isZh
+        ? "✓ 已刷新"
+        : "✓ Updated"
+      : isZh
+        ? "刷新"
+        : "Refresh";
+
   const refreshAllBtn = el("button", {
-    className: "btn primary",
-    text: isZh ? "刷新" : "Refresh",
+    className: isRefreshingAll
+      ? "btn primary is-refreshing"
+      : isJustDoneAll
+        ? "btn primary is-success"
+        : "btn primary",
     title: isZh ? "刷新全部账号额度与 PRO/ULTRA/FREE 等级" : "Refresh all quotas and tiers"
   });
-  refreshAllBtn.addEventListener("click", () =>
-    vscodeApi.postMessage({ type: "refresh-all-quotas" })
-  );
+  refreshAllBtn.type = "button";
+  refreshAllBtn.disabled = isRefreshingAll;
+  if (!isJustDoneAll) {
+    refreshAllBtn.appendChild(createRefreshSvg("refresh-ico"));
+  }
+  refreshAllBtn.appendChild(el("span", { text: refreshLabel }));
+  refreshAllBtn.addEventListener("click", () => {
+    if (isRefreshingAll) return;
+    pendingRefreshAll = true;
+    justRefreshedAllUntil = 0;
+    render();
+    vscodeApi.postMessage({ type: "refresh-all-quotas" });
+  });
 
   topRow.append(searchWrap, addBtn, importBtn, refreshAllBtn);
   toolbar.appendChild(topRow);
@@ -891,10 +1037,21 @@ function renderAccountsTab(container: HTMLElement, s: SidebarViewState, isZh: bo
       s.ideIsolation.mode === "isolated-active" &&
       s.ideIsolation.authMissing
   );
+  const refreshingSet = new Set<string>([
+    ...(s.refreshingAccountIds || []),
+    ...pendingRefreshAccountIds
+  ]);
   const accList = el("div", { className: "acc-list" });
   for (const acc of sorted) {
     accList.appendChild(
-      renderAccountCard(acc, s.switchingAccountId ?? null, isZh, dragEnabled, authDesynced)
+      renderAccountCard(
+        acc,
+        s.switchingAccountId ?? null,
+        isZh,
+        dragEnabled,
+        authDesynced,
+        refreshingSet
+      )
     );
   }
   container.appendChild(accList);
@@ -905,11 +1062,13 @@ function renderAccountCard(
   switchingAccountId: string | null,
   isZh: boolean,
   dragEnabled: boolean,
-  authDesynced = false
+  authDesynced = false,
+  refreshingIds: ReadonlySet<string> = new Set()
 ): HTMLElement {
   const isJustSwitched = acc.isCurrent && Date.now() < highlightCurrentUntil;
+  const isJustRefreshed = Date.now() < (justRefreshedAccUntil.get(acc.id) ?? 0);
   const card = el("div", {
-    className: `acc-card${acc.isCurrent ? " current" : ""}${isJustSwitched ? " just-switched" : ""}${acc.isDisabled ? " disabled" : ""}`
+    className: `acc-card${acc.isCurrent ? " current" : ""}${isJustSwitched ? " just-switched" : ""}${isJustRefreshed ? " just-refreshed" : ""}${acc.isDisabled ? " disabled" : ""}`
   });
 
   const displayTier = resolveDisplayTier(acc);
@@ -1037,14 +1196,25 @@ function renderAccountCard(
     vscodeApi.postMessage({ type: "edit-account-label", accountId: acc.id })
   );
 
+  const isAccRefreshing = refreshingIds.has(acc.id);
+  const relUpdated = formatRelativeUpdated(acc.quotaUpdatedAt, isZh);
   const refBtn = el("button", {
-    className: "icon-btn",
-    text: "↻",
-    title: isZh ? "刷新额度与等级" : "Refresh quota & tier"
+    className: isAccRefreshing ? "icon-btn refresh-acc-btn is-spinning" : "icon-btn refresh-acc-btn",
+    title: isZh
+      ? `刷新额度与等级（上次：${relUpdated}）`
+      : `Refresh quota & tier (last: ${relUpdated})`
   });
-  refBtn.addEventListener("click", () =>
-    vscodeApi.postMessage({ type: "refresh-quota", accountId: acc.id })
-  );
+  refBtn.type = "button";
+  refBtn.disabled = isAccRefreshing;
+  refBtn.appendChild(createRefreshSvg("refresh-ico"));
+  refBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (isAccRefreshing) return;
+    pendingRefreshAccountIds.add(acc.id);
+    justRefreshedAccUntil.delete(acc.id);
+    render();
+    vscodeApi.postMessage({ type: "refresh-quota", accountId: acc.id });
+  });
 
   const disBtn = el("button", {
     className: acc.isDisabled ? "icon-btn tone-enable" : "icon-btn tone-disable",
@@ -2353,7 +2523,15 @@ function renderTelemetryTab(container: HTMLElement, s: SidebarViewState, isZh: b
       vscodeApi.postMessage({ type: "fork-session", conversationId }),
     onExportSession: (conversationId) =>
       vscodeApi.postMessage({ type: "export-session", conversationId }),
-    onRefreshQuotas: () => vscodeApi.postMessage({ type: "refresh-all-quotas" }),
+    onRefreshQuotas: () => {
+      if (s.refreshingAllQuotas || pendingRefreshAll) return;
+      pendingRefreshAll = true;
+      justRefreshedAllUntil = 0;
+      render();
+      vscodeApi.postMessage({ type: "refresh-all-quotas" });
+    },
+    refreshingQuotas: Boolean(s.refreshingAllQuotas || pendingRefreshAll),
+    refreshProgress: s.refreshProgress ?? null,
     onCopyText: (text) => vscodeApi.postMessage({ type: "copy-text", text }),
     onOpenStandalone: () => vscodeApi.postMessage({ type: "open-dashboard" }),
     renderLiveSession: (sessionHost) => renderLiveSessionView(sessionHost, s, isZh)
@@ -3605,12 +3783,54 @@ function render(): void {
   }
 }
 
+function applyAccountRefreshTracking(
+  accounts: StoredAccountRecord[],
+  srvRefreshingAll: boolean | undefined,
+  srvRefreshingIds: string[] | undefined,
+  hasBanner: boolean
+): void {
+  const srvSet = new Set(srvRefreshingIds || []);
+  let bumpFeedbackTimer = false;
+  for (const acc of accounts) {
+    const prevTs = lastQuotaUpdatedByAcc.get(acc.id);
+    const nextTs = acc.quotaUpdatedAt ?? 0;
+    if (prevTs !== undefined && nextTs > prevTs) {
+      justRefreshedAccUntil.set(acc.id, Date.now() + 1200);
+      pendingRefreshAccountIds.delete(acc.id);
+      bumpFeedbackTimer = true;
+    }
+    if (srvSet.has(acc.id)) {
+      pendingRefreshAccountIds.delete(acc.id);
+    } else if (hasBanner && !srvRefreshingAll && srvSet.size === 0) {
+      pendingRefreshAccountIds.delete(acc.id);
+    }
+    lastQuotaUpdatedByAcc.set(acc.id, nextTs);
+  }
+  if (srvRefreshingAll === true) {
+    pendingRefreshAll = false;
+  } else if (srvRefreshingAll === false) {
+    pendingRefreshAll = false;
+  }
+  const nowRefreshingAll = Boolean(srvRefreshingAll);
+  if (wasRefreshingAll && !nowRefreshingAll) {
+    justRefreshedAllUntil = Date.now() + 2200;
+    bumpFeedbackTimer = true;
+  }
+  wasRefreshingAll = nowRefreshingAll;
+  if (bumpFeedbackTimer) {
+    scheduleFeedbackRerender(2300);
+  }
+}
+
 window.addEventListener("message", (event) => {
   const msg = event.data as {
     type?: string;
     state?: SidebarViewState;
     accounts?: SidebarViewState["accounts"];
     currentAccountId?: string | null;
+    refreshingAllQuotas?: boolean;
+    refreshProgress?: SidebarViewState["refreshProgress"];
+    refreshingAccountIds?: string[];
     statusBanner?: SidebarViewState["statusBanner"];
     summary?: DashboardSummary;
     progress?: DashboardLoadProgress;
@@ -3620,6 +3840,12 @@ window.addEventListener("message", (event) => {
     error?: string;
   };
   if (msg?.type === "state" && msg.state) {
+    applyAccountRefreshTracking(
+      msg.state.accounts,
+      msg.state.refreshingAllQuotas,
+      msg.state.refreshingAccountIds,
+      Boolean(msg.state.statusBanner)
+    );
     const nextCurrentId =
       msg.state.currentAccountId ?? msg.state.accounts.find((a) => a.isCurrent)?.id ?? null;
     const switchedJustNow =
@@ -3675,11 +3901,27 @@ window.addEventListener("message", (event) => {
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
   } else if (msg?.type === "accounts-patch" && Array.isArray(msg.accounts) && viewState) {
+    applyAccountRefreshTracking(
+      msg.accounts,
+      msg.refreshingAllQuotas,
+      msg.refreshingAccountIds,
+      Boolean(msg.statusBanner)
+    );
     viewState = {
       ...viewState,
       accounts: msg.accounts,
       currentAccountId:
         msg.currentAccountId !== undefined ? msg.currentAccountId : viewState.currentAccountId,
+      refreshingAllQuotas:
+        msg.refreshingAllQuotas !== undefined
+          ? msg.refreshingAllQuotas
+          : viewState.refreshingAllQuotas,
+      refreshProgress:
+        msg.refreshProgress !== undefined ? msg.refreshProgress : viewState.refreshProgress,
+      refreshingAccountIds:
+        msg.refreshingAccountIds !== undefined
+          ? msg.refreshingAccountIds
+          : viewState.refreshingAccountIds,
       statusBanner:
         msg.statusBanner !== undefined ? msg.statusBanner : viewState.statusBanner
     };
@@ -3693,6 +3935,7 @@ window.addEventListener("message", (event) => {
           tier: a.tier,
           isCurrent: a.isCurrent,
           isDisabled: a.isDisabled,
+          quotaUpdatedAt: a.quotaUpdatedAt,
           quotaError: a.quotaError,
           quotaGroups: a.quotaGroups
         }))

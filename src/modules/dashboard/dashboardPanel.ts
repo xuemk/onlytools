@@ -18,6 +18,7 @@ export function toDashboardAccountsSummary(
     tier: a.tier,
     isCurrent: a.isCurrent,
     isDisabled: a.isDisabled,
+    quotaUpdatedAt: a.quotaUpdatedAt,
     quotaError: a.quotaError,
     quotaGroups: a.quotaGroups
   }));
@@ -148,11 +149,19 @@ export class DashboardPanel implements vscode.Disposable {
     });
   }
 
-  public async pushAccountsOnly(accounts: StoredAccountRecord[]): Promise<void> {
+  public async pushAccountsOnly(
+    accounts: StoredAccountRecord[],
+    opts?: {
+      refreshingQuotas?: boolean;
+      refreshProgress?: { completed: number; total: number } | null;
+    }
+  ): Promise<void> {
     if (!this.panel) return;
     await this.panel.webview.postMessage({
       type: "accounts-update",
-      accounts: toDashboardAccountsSummary(accounts)
+      accounts: toDashboardAccountsSummary(accounts),
+      refreshingQuotas: opts?.refreshingQuotas,
+      refreshProgress: opts?.refreshProgress
     });
   }
 

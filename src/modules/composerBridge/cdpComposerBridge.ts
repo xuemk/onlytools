@@ -239,6 +239,7 @@ export function buildComposerOverlayPayload(input: {
   accounts: StoredAccountRecord[];
   switchingAccountId?: string | null;
   switchProgress?: ComposerSwitchProgress | null;
+  refreshingQuotas?: boolean;
 }): ComposerOverlayPayload {
   let conversation: ComposerOverlayConversation | null = null;
   if (input.activeConversation) {
@@ -263,6 +264,7 @@ export function buildComposerOverlayPayload(input: {
     switchableAccounts,
     switchingAccountId: input.switchingAccountId ?? null,
     switchProgress: input.switchProgress ?? null,
+    refreshingQuotas: Boolean(input.refreshingQuotas),
     updatedAt: Date.now()
   };
 }

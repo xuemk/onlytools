@@ -170,8 +170,8 @@
         },
         "onlytools.backgroundRefreshIntervalMinutes": {
           "type": "number",
-          "default": 7,
-          "minimum": 2,
+          "default": 5,
+          "minimum": 1,
           "maximum": 1440,
           "description": "%config.backgroundRefreshIntervalMinutes%"
         },

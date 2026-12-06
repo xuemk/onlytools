@@ -605,6 +605,48 @@ button.btn:disabled {
   cursor: not-allowed;
 }
 
+.refresh-ico {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  display: block;
+}
+
+@keyframes onlytoolsSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+button.btn.primary.is-refreshing {
+  opacity: 0.88;
+  filter: none;
+  cursor: progress;
+}
+
+button.btn.is-refreshing .refresh-ico,
+.icon-btn.is-spinning .refresh-ico {
+  animation: onlytoolsSpin 0.75s linear infinite;
+  transform-origin: center;
+}
+
+button.btn.primary.is-success {
+  background: var(--tone-ok);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+.icon-btn.is-spinning {
+  color: var(--tone-info);
+  border-color: var(--tone-info-border);
+  background: var(--tone-info-bg);
+  opacity: 1;
+  cursor: progress;
+}
+
 input.input, textarea.input {
   width: 100%;
 }
@@ -652,6 +694,21 @@ input.input, textarea.input {
 
 .acc-card.current.just-switched {
   animation: onlytoolsCardSwitchGlow 1.4s ease-out;
+}
+
+.acc-card.just-refreshed {
+  animation: onlytoolsCardRefreshedPulse 1.1s ease-out;
+}
+
+@keyframes onlytoolsCardRefreshedPulse {
+  0% {
+    border-color: var(--tone-ok);
+    box-shadow: 0 0 0 2px var(--tone-ok-bg), var(--ui-shadow);
+  }
+  100% {
+    border-color: var(--ui-border);
+    box-shadow: var(--ui-shadow);
+  }
 }
 
 @keyframes onlytoolsCardSwitchGlow {

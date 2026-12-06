@@ -2645,6 +2645,161 @@ test("21. Isolated token auto-heal, cli.log no_token detection, logout & rate-li
   assert.ok(extSrc.includes("scheduleStartupAuthRecheck"));
 });
 
+test("24. Quota refresh scheduling, authoritative bucket preservation & UI refresh animation wiring", async () => {
+  const nowMs = Date.parse("2026-12-06T12:00:00Z");
+
+  // 24A: mergeQuotaGroups keeps authoritative non-expired 5h bucket (99%) when runtime LS sends empty buckets (synthetic 100%)
+  const existingWithBuckets = [
+    {
+      key: "gemini",
+      displayName: "Gemini Models",
+      fiveHourPercent: 99,
+      fiveHourResetTime: "2026-12-06T16:55:00Z",
+      weeklyPercent: 100,
+      weeklyResetTime: "2026-12-13T10:00:00Z",
+      buckets: [
+        { bucketId: "gemini-5h", window: "5h", remainingFraction: 0.9918, percentage: 99, resetTime: "2026-12-06T16:55:00Z" },
+        { bucketId: "gemini-weekly", window: "weekly", remainingFraction: 1, percentage: 100, resetTime: "2026-12-13T10:00:00Z" }
+      ]
+    }
+  ];
+  const syntheticLsIncoming = [
+    {
+      key: "gemini",
+      displayName: "Gemini Models",
+      fiveHourPercent: 100,
+      fiveHourResetTime: "2026-12-06T16:54:00Z",
+      buckets: []
+    }
+  ];
+  const preserved = mod.mergeQuotaGroups(existingWithBuckets, syntheticLsIncoming, nowMs);
+  assert.equal(preserved.length, 1);
+  assert.equal(preserved[0].fiveHourPercent, 99);
+  assert.equal(preserved[0].fiveHourResetTime, "2026-12-06T16:55:00Z");
+
+  // Updates cleanly once resetTime is expired or incoming carries authoritative buckets
+  const afterExpiryMs = Date.parse("2026-12-06T17:00:00Z");
+  const updatedOnExpiry = mod.mergeQuotaGroups(existingWithBuckets, syntheticLsIncoming, afterExpiryMs);
+  assert.equal(updatedOnExpiry[0].fiveHourPercent, 100);
+
+  const realBucketIncoming = [
+    {
+      key: "gemini",
+      displayName: "Gemini Models",
+      fiveHourPercent: 88,
+      fiveHourResetTime: "2026-12-06T16:55:00Z",
+      buckets: [{ bucketId: "gemini-5h", window: "5h", remainingFraction: 0.88, percentage: 88 }]
+    }
+  ];
+  const updatedWithBucket = mod.mergeQuotaGroups(existingWithBuckets, realBucketIncoming, nowMs);
+  assert.equal(updatedWithBucket[0].fiveHourPercent, 88);
+
+  // 24B: computeNextQuotaRefreshDelayMs preserves elapsed time across focus switches and fires fast when overdue
+  const delayRemaining = mod.computeNextQuotaRefreshDelayMs({
+    intervalMinutes: 5,
+    lastRefreshAtMs: nowMs - 4 * 60_000,
+    nowMs,
+    focused: true,
+    jitterFactor: 1
+  });
+  assert.equal(delayRemaining, 60_000);
+
+  const delayOverdueFocused = mod.computeNextQuotaRefreshDelayMs({
+    intervalMinutes: 5,
+    lastRefreshAtMs: nowMs - 6 * 60_000,
+    nowMs,
+    focused: true,
+    jitterFactor: 1
+  });
+  assert.ok(delayOverdueFocused <= 2_000);
+
+  const delayUnfocused = mod.computeNextQuotaRefreshDelayMs({
+    intervalMinutes: 5,
+    lastRefreshAtMs: nowMs,
+    nowMs,
+    focused: false,
+    jitterFactor: 1
+  });
+  assert.equal(delayUnfocused, 15 * 60_000);
+
+  // 24C: hasStaleOrExpiredAccountQuota detects missing timestamps, aged quotas, and passed reset boundaries while skipping disabled accounts
+  assert.equal(
+    mod.hasStaleOrExpiredAccountQuota(
+      [{ isDisabled: true, quotaUpdatedAt: 0 }],
+      nowMs,
+      5 * 60_000
+    ),
+    false
+  );
+  assert.equal(
+    mod.hasStaleOrExpiredAccountQuota(
+      [{ isDisabled: false, quotaUpdatedAt: 0 }],
+      nowMs,
+      5 * 60_000
+    ),
+    true
+  );
+  assert.equal(
+    mod.hasStaleOrExpiredAccountQuota(
+      [
+        {
+          isDisabled: false,
+          quotaUpdatedAt: nowMs - 60_000,
+          quotaGroups: [
+            {
+              key: "gemini",
+              displayName: "Gemini",
+              fiveHourResetTime: "2026-12-06T11:59:30Z",
+              buckets: []
+            }
+          ]
+        }
+      ],
+      nowMs,
+      5 * 60_000
+    ),
+    true
+  );
+  assert.equal(
+    mod.hasStaleOrExpiredAccountQuota(
+      [
+        {
+          isDisabled: false,
+          quotaUpdatedAt: nowMs - 60_000,
+          quotaGroups: [
+            {
+              key: "gemini",
+              displayName: "Gemini",
+              fiveHourResetTime: "2026-12-06T14:00:00Z",
+              buckets: []
+            }
+          ]
+        }
+      ],
+      nowMs,
+      5 * 60_000
+    ),
+    false
+  );
+
+  // 24D: UI animation & refresh wiring assertions
+  const sidebarSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/webview/sidebarApp.ts"), "utf8");
+  assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(sidebarSrc), false);
+  assert.ok(sidebarSrc.includes("createRefreshSvg"));
+  assert.ok(sidebarSrc.includes("is-refreshing"));
+  assert.ok(sidebarSrc.includes("is-spinning"));
+  assert.ok(sidebarSrc.includes("update-refresh-settings"));
+
+  const extSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/extension.ts"), "utf8");
+  assert.ok(extSrc.includes("computeNextQuotaRefreshDelayMs"));
+  assert.ok(extSrc.includes("hasStaleOrExpiredAccountQuota"));
+  assert.ok(extSrc.includes("maybeRefreshCurrentAccountAfterTurn"));
+  assert.ok(extSrc.includes("refreshingAllQuotas"));
+
+  const composerSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/webview/composerInject.ts"), "utf8");
+  assert.ok(composerSrc.includes("refreshingQuotas"));
+});
+
 test.after(() => {
   fs.rmSync(testTmpRoot, { recursive: true, force: true });
 });

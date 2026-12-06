@@ -19,6 +19,8 @@ interface StandaloneState {
   locale: "zh-CN" | "en";
   summary: DashboardSummary | null;
   progress: DashboardLoadProgress | null;
+  refreshingQuotas: boolean;
+  refreshProgress: { completed: number; total: number } | null;
   ui: DashboardRendererState;
 }
 
@@ -26,6 +28,8 @@ const state: StandaloneState = {
   locale: "zh-CN",
   summary: null,
   progress: null,
+  refreshingQuotas: false,
+  refreshProgress: null,
   ui: createDefaultDashboardState()
 };
 
@@ -58,7 +62,14 @@ function render(): void {
       vscodeApi.postMessage({ type: "fork-session", conversationId }),
     onExportSession: (conversationId) =>
       vscodeApi.postMessage({ type: "export-session", conversationId }),
-    onRefreshQuotas: () => vscodeApi.postMessage({ type: "refresh-quotas" }),
+    onRefreshQuotas: () => {
+      if (state.refreshingQuotas) return;
+      state.refreshingQuotas = true;
+      render();
+      vscodeApi.postMessage({ type: "refresh-quotas" });
+    },
+    refreshingQuotas: state.refreshingQuotas,
+    refreshProgress: state.refreshProgress,
     onCopyText: (text) => vscodeApi.postMessage({ type: "copy-text", text })
   });
 
@@ -80,6 +91,8 @@ window.addEventListener("message", (event) => {
     summary?: DashboardSummary;
     progress?: DashboardLoadProgress;
     accounts?: DashboardAccountQuotaSummary[];
+    refreshingQuotas?: boolean;
+    refreshProgress?: { completed: number; total: number } | null;
   };
   if (msg?.type === "summary-loading") {
     state.locale = msg.locale || state.locale;
@@ -90,8 +103,16 @@ window.addEventListener("message", (event) => {
     state.summary = msg.summary;
     state.progress = msg.progress || { scanned: 0, total: 0, done: true };
     render();
-  } else if (msg?.type === "accounts-update" && Array.isArray(msg.accounts) && state.summary) {
-    state.summary = { ...state.summary, accounts: msg.accounts };
+  } else if (msg?.type === "accounts-update" && Array.isArray(msg.accounts)) {
+    if (msg.refreshingQuotas !== undefined) {
+      state.refreshingQuotas = msg.refreshingQuotas;
+    }
+    if (msg.refreshProgress !== undefined) {
+      state.refreshProgress = msg.refreshProgress;
+    }
+    if (state.summary) {
+      state.summary = { ...state.summary, accounts: msg.accounts };
+    }
     if (state.ui.activeTab === "quota") {
       render();
     }

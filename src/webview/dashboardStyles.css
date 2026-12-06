@@ -1239,6 +1239,9 @@ table.dash-table {
 }
 
 .primary-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   border: 1px solid transparent;
   background: var(--d-accent);
   color: #ffffff;
@@ -1249,8 +1252,32 @@ table.dash-table {
   cursor: pointer;
 }
 
-.primary-btn:hover {
+.primary-btn:hover:not(:disabled) {
   filter: brightness(0.94);
+}
+
+.primary-btn.is-refreshing {
+  opacity: 0.88;
+  cursor: progress;
+}
+
+.dash-refresh-ico {
+  flex-shrink: 0;
+  display: block;
+}
+
+@keyframes dashSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.primary-btn.is-refreshing .dash-refresh-ico {
+  animation: dashSpin 0.75s linear infinite;
+  transform-origin: center;
 }
 
 /* Authoritative Container Breakpoints */

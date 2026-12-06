@@ -107,20 +107,46 @@ function postCloudCodeJson(
   });
 }
 
+let preferredCloudCodeOrigin: string | null = null;
+
+function prioritizeUrlsByOrigin(urls: string[], preferredOrigin: string | null): string[] {
+  if (!preferredOrigin) return urls;
+  const preferred: string[] = [];
+  const rest: string[] = [];
+  for (const url of urls) {
+    try {
+      if (new URL(url).origin === preferredOrigin) {
+        preferred.push(url);
+        continue;
+      }
+    } catch {
+      // ignore invalid URL
+    }
+    rest.push(url);
+  }
+  return [...preferred, ...rest];
+}
+
 async function postFirstWorkingEndpoint(
   urls: string[],
   accessToken: string,
-  payload: unknown
+  payload: unknown,
+  timeoutMs = 10_000
 ): Promise<{ status: number; json: Record<string, unknown> | null }> {
   let lastStatus = 0;
-  for (const url of urls) {
+  for (const url of prioritizeUrlsByOrigin(urls, preferredCloudCodeOrigin)) {
     try {
-      const res = await postCloudCodeJson(url, accessToken, payload);
+      const res = await postCloudCodeJson(url, accessToken, payload, timeoutMs);
       lastStatus = res.status;
       if (res.status === 403) {
         return { status: 403, json: null };
       }
       if (res.status >= 200 && res.status < 300) {
+        try {
+          preferredCloudCodeOrigin = new URL(url).origin;
+        } catch {
+          // ignore invalid origin
+        }
         return { status: res.status, json: JSON.parse(res.body) as Record<string, unknown> };
       }
     } catch {
@@ -388,13 +414,39 @@ export function enrichQuotaGroupsWithModels(
     .filter((g): g is QuotaGroupSummary => Boolean(g));
 }
 
+function hasWindowBucket(
+  buckets: QuotaWindowBucket[] | undefined,
+  target: "5h" | "weekly"
+): boolean {
+  if (!Array.isArray(buckets) || buckets.length === 0) {
+    return false;
+  }
+  return buckets.some((b) => {
+    if (!b) return false;
+    if (b.window === target) return true;
+    const id = String(b.bucketId || "");
+    if (target === "5h") {
+      return /5h|five.?hour/i.test(id) || /5.?hour/i.test(String(b.window || ""));
+    }
+    return /weekly|week/i.test(id) || /week/i.test(String(b.window || ""));
+  });
+}
+
+function isIsoTimeExpired(iso: string | undefined, nowMs: number): boolean {
+  if (!iso) return false;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && ms <= nowMs;
+}
+
 /**
  * Non-destructively merges runtime LS quota groups onto cached account quota groups by group key
- * so partial LS summaries (e.g. Gemini-only) never wipe out cached Claude/GPT groups.
+ * so partial LS summaries (e.g. Gemini-only) never wipe out cached Claude/GPT groups, and synthetic
+ * empty-bucket percentages from GetUserStatus never overwrite authoritative non-expired buckets.
  */
 export function mergeQuotaGroups(
   existing: QuotaGroupSummary[],
-  incoming: QuotaGroupSummary[]
+  incoming: QuotaGroupSummary[],
+  nowMs = Date.now()
 ): QuotaGroupSummary[] {
   const sanitizedExisting = existing.filter(
     (g) => g.key !== "argon" && !/argon/i.test(g.displayName || "")
@@ -415,13 +467,37 @@ export function mergeQuotaGroups(
       map.set(g.key, { ...g, buckets: [...g.buckets] });
       continue;
     }
+    const prevHas5h = hasWindowBucket(prev.buckets, "5h");
+    const inHas5h = hasWindowBucket(g.buckets, "5h");
+    const keepPrev5h =
+      prevHas5h &&
+      !inHas5h &&
+      prev.fiveHourPercent !== undefined &&
+      !isIsoTimeExpired(prev.fiveHourResetTime, nowMs);
+
+    const prevHasWk = hasWindowBucket(prev.buckets, "weekly");
+    const inHasWk = hasWindowBucket(g.buckets, "weekly");
+    const keepPrevWk =
+      prevHasWk &&
+      !inHasWk &&
+      prev.weeklyPercent !== undefined &&
+      !isIsoTimeExpired(prev.weeklyResetTime, nowMs);
+
     map.set(g.key, {
       key: g.key,
       displayName: g.displayName || prev.displayName,
-      fiveHourPercent: g.fiveHourPercent ?? prev.fiveHourPercent,
-      fiveHourResetTime: g.fiveHourResetTime ?? prev.fiveHourResetTime,
-      weeklyPercent: g.weeklyPercent ?? prev.weeklyPercent,
-      weeklyResetTime: g.weeklyResetTime ?? prev.weeklyResetTime,
+      fiveHourPercent: keepPrev5h
+        ? prev.fiveHourPercent
+        : (g.fiveHourPercent ?? prev.fiveHourPercent),
+      fiveHourResetTime: keepPrev5h
+        ? prev.fiveHourResetTime
+        : (g.fiveHourResetTime ?? prev.fiveHourResetTime),
+      weeklyPercent: keepPrevWk
+        ? prev.weeklyPercent
+        : (g.weeklyPercent ?? prev.weeklyPercent),
+      weeklyResetTime: keepPrevWk
+        ? prev.weeklyResetTime
+        : (g.weeklyResetTime ?? prev.weeklyResetTime),
       modelsHint: g.modelsHint || prev.modelsHint,
       buckets: g.buckets.length > 0 ? [...g.buckets] : [...prev.buckets]
     });
@@ -430,6 +506,56 @@ export function mergeQuotaGroups(
   return order
     .map((k) => map.get(k))
     .filter((g): g is QuotaGroupSummary => Boolean(g));
+}
+
+export function computeNextQuotaRefreshDelayMs(params: {
+  intervalMinutes: number;
+  lastRefreshAtMs: number;
+  nowMs?: number;
+  focused: boolean;
+  jitterFactor?: number;
+}): number {
+  const baseMs = Math.max(1, params.intervalMinutes) * 60_000;
+  const effectiveMs = params.focused ? baseMs : baseMs * 3;
+  const nowMs = params.nowMs ?? Date.now();
+  if (!params.lastRefreshAtMs || params.lastRefreshAtMs <= 0) {
+    return params.focused ? 1_500 : 5_000;
+  }
+  const elapsed = Math.max(0, nowMs - params.lastRefreshAtMs);
+  if (elapsed >= effectiveMs) {
+    return params.focused ? 1_500 : 5_000;
+  }
+  const remaining = effectiveMs - elapsed;
+  const jf = params.jitterFactor ?? 0.9 + Math.random() * 0.2;
+  return Math.max(5_000, Math.round(remaining * jf));
+}
+
+export function hasStaleOrExpiredAccountQuota(
+  accounts: ReadonlyArray<{
+    isDisabled?: boolean;
+    quotaUpdatedAt?: number;
+    quotaGroups?: QuotaGroupSummary[];
+  }>,
+  nowMs: number,
+  maxAgeMs: number
+): boolean {
+  for (const acc of accounts) {
+    if (acc.isDisabled) continue;
+    const updatedAt = acc.quotaUpdatedAt ?? 0;
+    if (!updatedAt || updatedAt <= 0 || nowMs - updatedAt >= maxAgeMs) {
+      return true;
+    }
+    for (const grp of acc.quotaGroups || []) {
+      for (const iso of [grp.fiveHourResetTime, grp.weeklyResetTime]) {
+        if (!iso) continue;
+        const resetMs = Date.parse(iso);
+        if (Number.isFinite(resetMs) && resetMs <= nowMs && resetMs > updatedAt) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 export interface RawAgentModelSort {
@@ -779,12 +905,19 @@ export async function fetchAccountQuotaRemote(
   }
 
   const modelsReqPayload = projectId ? { project: projectId } : {};
-  let modelsRes = await postFirstWorkingEndpoint(FETCH_MODELS_URLS, accessToken, modelsReqPayload);
+  let [modelsRes, summaryRes, creditsRes] = await Promise.all([
+    postFirstWorkingEndpoint(FETCH_MODELS_URLS, accessToken, modelsReqPayload, 10_000),
+    postFirstWorkingEndpoint(RETRIEVE_QUOTA_SUMMARY_URLS, accessToken, modelsReqPayload, 10_000),
+    postFirstWorkingEndpoint(FETCH_CREDITS_URLS, accessToken, {}, 4_000)
+  ]);
+
   if (modelsRes.status === 403 && projectId) {
-    modelsRes = await postFirstWorkingEndpoint(FETCH_MODELS_URLS, accessToken, {});
+    modelsRes = await postFirstWorkingEndpoint(FETCH_MODELS_URLS, accessToken, {}, 10_000);
+  }
+  if (summaryRes.status === 403 && projectId) {
+    summaryRes = await postFirstWorkingEndpoint(RETRIEVE_QUOTA_SUMMARY_URLS, accessToken, {}, 10_000);
   }
 
-  const creditsRes = await postFirstWorkingEndpoint(FETCH_CREDITS_URLS, accessToken, {});
   const aiCredits = parseCreditsFromPayloads(creditsRes.json, assistJson);
 
   if (modelsRes.status === 403 || !modelsRes.json) {
@@ -812,11 +945,6 @@ export async function fetchAccountQuotaRemote(
     modelsRes.json.models as Record<string, unknown> | undefined,
     modelsRes.json.agentModelSorts as RawAgentModelSort[] | undefined,
     modelsRes.json.groupedModels as Record<string, RawGroupedModelMeta> | undefined
-  );
-  const summaryRes = await postFirstWorkingEndpoint(
-    RETRIEVE_QUOTA_SUMMARY_URLS,
-    accessToken,
-    projectId ? { project: projectId } : {}
   );
   const parsedGroups = parseQuotaGroups(
     summaryRes.json?.groups as RawQuotaGroup[] | undefined
