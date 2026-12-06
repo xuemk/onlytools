@@ -19,6 +19,7 @@ type MountMode = "composer-model-anchor" | "composer-fallback" | "dock" | "unmou
 
 interface ModelRefreshSummary {
   refreshed: boolean;
+  loginGateVisible?: boolean;
   email: string | null;
   tierName: string | null;
   modelCount: number;
@@ -1209,10 +1210,35 @@ function readJetskiModelContext(): {
   return { refreshModels: null, email: null, tierName: null, modelCount: 0 };
 }
 
+function isJetskiLoginGateVisible(): boolean {
+  const hasVisibleComposer = Array.from(
+    document.querySelectorAll(
+      '[data-testid="model-selector-trigger"], .surface-composer-card, [data-testid="agent-input-box"]'
+    )
+  ).some((node) => !node.closest(`[${STRIP_ATTR}],[${POPOVER_ATTR}]`) && isElementVisible(node));
+  if (hasVisibleComposer) {
+    return false;
+  }
+  const candidates = Array.from(document.querySelectorAll("button, a")).filter(
+    (node) => !node.closest(`[${STRIP_ATTR}],[${POPOVER_ATTR}]`) && isElementVisible(node)
+  );
+  return candidates.some((node) =>
+    /Continue with Google|Continue with Google Cloud|Sign In with SSO|Having trouble signing in|Verify your account|Complete verification/i.test(
+      (node.textContent || "").trim()
+    )
+  );
+}
+
 async function refreshJetskiModelsInFrame(expectedEmail?: string): Promise<ModelRefreshSummary> {
   const ctx = readJetskiModelContext();
   if (!ctx.refreshModels) {
-    return { refreshed: false, email: null, tierName: null, modelCount: 0 };
+    return {
+      refreshed: false,
+      loginGateVisible: isJetskiLoginGateVisible(),
+      email: null,
+      tierName: null,
+      modelCount: 0
+    };
   }
   try {
     await ctx.refreshModels();
@@ -1239,6 +1265,7 @@ async function refreshJetskiModelsInFrame(expectedEmail?: string): Promise<Model
 
   return {
     refreshed: true,
+    loginGateVisible: isJetskiLoginGateVisible(),
     email: after.email,
     tierName: after.tierName,
     modelCount: after.modelCount

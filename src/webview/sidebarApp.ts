@@ -843,6 +843,41 @@ function renderAccountsTab(container: HTMLElement, s: SidebarViewState, isZh: bo
   } else if (
     s.ideIsolation?.isIde290 &&
     s.ideIsolation.mode === "isolated-active" &&
+    s.ideIsolation.authRestricted
+  ) {
+    const iso = s.ideIsolation;
+    const strip = el("div", { className: "iso-strip" });
+    const stripMsg = isZh
+      ? "当前账号需完成 Google 安全验证后才能登录 IDE"
+      : "Active account requires Google verification to sign in";
+    strip.appendChild(el("span", { className: "iso-strip-text", text: stripMsg, title: stripMsg }));
+
+    const stripActions = el("div", { className: "iso-strip-actions" });
+    if (iso.verificationUrl) {
+      const verifyBtn = el("button", {
+        className: "btn btn-sm",
+        text: isZh ? "去验证" : "Verify"
+      });
+      verifyBtn.type = "button";
+      verifyBtn.addEventListener("click", () =>
+        vscodeApi.postMessage({ type: "open-external-url", url: iso.verificationUrl })
+      );
+      stripActions.appendChild(verifyBtn);
+    }
+    const switchBtn = el("button", {
+      className: "btn btn-sm primary",
+      text: isZh ? "切换可用账号" : "Switch Account"
+    });
+    switchBtn.type = "button";
+    switchBtn.addEventListener("click", () =>
+      vscodeApi.postMessage({ type: "resync-isolated-auth" })
+    );
+    stripActions.appendChild(switchBtn);
+    strip.appendChild(stripActions);
+    container.appendChild(strip);
+  } else if (
+    s.ideIsolation?.isIde290 &&
+    s.ideIsolation.mode === "isolated-active" &&
     s.ideIsolation.authMissing
   ) {
     const strip = el("div", { className: "iso-strip" });
@@ -1247,10 +1282,15 @@ function renderAccountsTab(container: HTMLElement, s: SidebarViewState, isZh: bo
   }
 
   const dragEnabled = accountSort === "default" && s.accounts.length > 1;
+  const authRestricted = Boolean(
+    s.ideIsolation?.isIde290 &&
+      s.ideIsolation.mode === "isolated-active" &&
+      s.ideIsolation.authRestricted
+  );
   const authDesynced = Boolean(
     s.ideIsolation?.isIde290 &&
       s.ideIsolation.mode === "isolated-active" &&
-      s.ideIsolation.authMissing
+      (s.ideIsolation.authMissing || s.ideIsolation.authRestricted)
   );
   const refreshingSet = new Set<string>([
     ...(s.refreshingAccountIds || []),
@@ -1266,7 +1306,8 @@ function renderAccountsTab(container: HTMLElement, s: SidebarViewState, isZh: bo
         dragEnabled,
         authDesynced,
         refreshingSet,
-        isWarmupRunning
+        isWarmupRunning,
+        authRestricted
       )
     );
   }
@@ -1280,7 +1321,8 @@ function renderAccountCard(
   dragEnabled: boolean,
   authDesynced = false,
   refreshingIds: ReadonlySet<string> = new Set(),
-  warmupRunning = false
+  warmupRunning = false,
+  authRestricted = false
 ): HTMLElement {
   const isJustSwitched = acc.isCurrent && Date.now() < highlightCurrentUntil;
   const isJustRefreshed = Date.now() < (justRefreshedAccUntil.get(acc.id) ?? 0);
@@ -1381,10 +1423,24 @@ function renderAccountCard(
     if (authDesynced) {
       const resyncBtn = el("button", {
         className: "action-status-pill warn",
-        text: isSwitchingThis ? (isZh ? "同步中" : "...") : isZh ? "重同步" : "Sync",
-        title: isZh
-          ? "IDE 后端当前未登录，点击立即恢复此账号凭证"
-          : "IDE backend unauthenticated; click to resync token"
+        text: isSwitchingThis
+          ? isZh
+            ? "同步中"
+            : "..."
+          : authRestricted
+            ? isZh
+              ? "需验证"
+              : "Verify"
+            : isZh
+              ? "重同步"
+              : "Sync",
+        title: authRestricted
+          ? isZh
+            ? "当前账号触发 Google 安全验证，点击切换可用账号或完成验证"
+            : "Account requires Google verification; click to switch or verify"
+          : isZh
+            ? "IDE 后端当前未登录，点击立即恢复此账号凭证"
+            : "IDE backend unauthenticated; click to resync token"
       });
       resyncBtn.type = "button";
       resyncBtn.disabled = anySwitching;
@@ -3465,38 +3521,48 @@ function renderEnhanceTab(container: HTMLElement, s: SidebarViewState, isZh: boo
   // Card 0: IDE 2.9.0 Account Isolation Switch
   if (s.ideIsolation?.isIde290) {
     const iso = s.ideIsolation;
-    const isIsolatedDesync = iso.mode === "isolated-active" && Boolean(iso.authMissing);
+    const isIsolatedRestricted = iso.mode === "isolated-active" && Boolean(iso.authRestricted);
+    const isIsolatedDesync =
+      iso.mode === "isolated-active" && Boolean(iso.authMissing || iso.authRestricted);
     const isoBadgeClass =
       iso.mode === "isolated-active" && !isIsolatedDesync
         ? "status-dot-pill ok"
         : "status-dot-pill warn";
     const isoBadgeText = isZh
       ? iso.mode === "isolated-active"
-        ? isIsolatedDesync
-          ? "凭证待同步"
-          : "已隔离"
+        ? isIsolatedRestricted
+          ? "需安全验证"
+          : isIsolatedDesync
+            ? "凭证待同步"
+            : "已隔离"
         : iso.mode === "isolated-pending-reload"
           ? "待重载生效"
           : iso.needsReload
             ? "待重载恢复共享"
             : "共享模式"
       : iso.mode === "isolated-active"
-        ? isIsolatedDesync
-          ? "Token Missing"
-          : "Isolated"
+        ? isIsolatedRestricted
+          ? "Verify Needed"
+          : isIsolatedDesync
+            ? "Token Missing"
+            : "Isolated"
         : iso.mode === "isolated-pending-reload"
           ? "Reload Needed"
           : "Shared";
 
     const isoDesc =
       iso.mode === "isolated-active"
-        ? isIsolatedDesync
+        ? isIsolatedRestricted
           ? isZh
-            ? "隔离模式已开启，但 IDE 后端当前凭证缺失（可能被 Antigravity 2.0 切号清理），点击下方按钮可一键恢复登录。"
-            : "Isolation is enabled, but the IDE backend token is missing (possibly cleaned by Antigravity 2.0). Click below to restore."
-          : isZh
-            ? `已启用独立目录 antigravity-ide${iso.isolatedEmail ? ` · 当前隔离账号: ${iso.isolatedEmail}` : ""}，与 Antigravity 2.0 互不影响。`
-            : `Isolated in antigravity-ide${iso.isolatedEmail ? ` (${iso.isolatedEmail})` : ""}; Antigravity 2.0 stays untouched.`
+            ? "当前隔离账号触发了 Google 安全验证（VALIDATION_REQUIRED），无法直接登录 IDE；请先完成验证或切换到其他正常账号。"
+            : "Active isolated account requires Google verification (VALIDATION_REQUIRED). Verify it or switch to another account."
+          : isIsolatedDesync
+            ? isZh
+              ? "隔离模式已开启，但 IDE 后端当前凭证缺失（可能被 Antigravity 2.0 切号清理），点击下方按钮可一键恢复登录。"
+              : "Isolation is enabled, but the IDE backend token is missing (possibly cleaned by Antigravity 2.0). Click below to restore."
+            : isZh
+              ? `已启用独立目录 antigravity-ide${iso.isolatedEmail ? ` · 当前隔离账号: ${iso.isolatedEmail}` : ""}，与 Antigravity 2.0 互不影响。`
+              : `Isolated in antigravity-ide${iso.isolatedEmail ? ` (${iso.isolatedEmail})` : ""}; Antigravity 2.0 stays untouched.`
         : iso.mode === "isolated-pending-reload"
           ? isZh
             ? "隔离配置已开启，请重载一次 IDE 窗口使进程参数与隔离变量生效。"
@@ -3537,10 +3603,27 @@ function renderEnhanceTab(container: HTMLElement, s: SidebarViewState, isZh: boo
     if (iso.needsReload || isIsolatedDesync) {
       const isoBtns = el("div", { className: "card-actions" });
       isoBtns.style.marginTop = "0";
+      if (isIsolatedRestricted && iso.verificationUrl) {
+        const verifyBtn = el("button", {
+          className: "btn btn-sm",
+          text: isZh ? "去验证" : "Verify"
+        });
+        verifyBtn.type = "button";
+        verifyBtn.addEventListener("click", () =>
+          vscodeApi.postMessage({ type: "open-external-url", url: iso.verificationUrl })
+        );
+        isoBtns.appendChild(verifyBtn);
+      }
       if (isIsolatedDesync) {
         const restoreBtn = el("button", {
           className: "btn btn-sm primary",
-          text: isZh ? "立即恢复登录" : "Restore Auth Now"
+          text: isIsolatedRestricted
+            ? isZh
+              ? "切换可用账号"
+              : "Switch Account"
+            : isZh
+              ? "立即恢复登录"
+              : "Restore Auth Now"
         });
         restoreBtn.addEventListener("click", () =>
           vscodeApi.postMessage({ type: "resync-isolated-auth" })
@@ -3913,33 +3996,43 @@ function render(): void {
   const headerRight = el("div", { className: "header-right" });
   if (s.ideIsolation?.isIde290) {
     const iso = s.ideIsolation;
-    const isIsolatedDesync = iso.mode === "isolated-active" && Boolean(iso.authMissing);
+    const isIsolatedRestricted = iso.mode === "isolated-active" && Boolean(iso.authRestricted);
+    const isIsolatedDesync =
+      iso.mode === "isolated-active" && Boolean(iso.authMissing || iso.authRestricted);
     const statusText = isZh
       ? iso.mode === "isolated-active"
-        ? isIsolatedDesync
-          ? "待同步"
-          : "已隔离"
+        ? isIsolatedRestricted
+          ? "待验证"
+          : isIsolatedDesync
+            ? "待同步"
+            : "已隔离"
         : iso.mode === "isolated-pending-reload"
           ? "待重载"
           : iso.needsReload
             ? "待重载"
             : "共享"
       : iso.mode === "isolated-active"
-        ? isIsolatedDesync
-          ? "Sync"
-          : "Isolated"
+        ? isIsolatedRestricted
+          ? "Verify"
+          : isIsolatedDesync
+            ? "Sync"
+            : "Isolated"
         : iso.mode === "isolated-pending-reload" || iso.needsReload
           ? "Reload"
           : "Shared";
     const actionHint =
       iso.mode === "isolated-active"
-        ? isIsolatedDesync
+        ? isIsolatedRestricted
           ? isZh
-            ? "隔离已开启，但 IDE 凭证缺失（可能被 2.0 清理）· 点击立即恢复登录"
-            : "Isolation active, token missing · Click to restore auth"
-          : isZh
-            ? "IDE 2.9.0 独立账号隔离已生效（与 2.0 互不影响）· 点击可关闭隔离"
-            : "IDE 2.9.0 isolation active · Click to disable"
+            ? "当前账号需完成 Google 安全验证 · 点击切换可用账号或去验证"
+            : "Active account requires Google verification · Click to switch or verify"
+          : isIsolatedDesync
+            ? isZh
+              ? "隔离已开启，但 IDE 凭证缺失（可能被 2.0 清理）· 点击立即恢复登录"
+              : "Isolation active, token missing · Click to restore auth"
+            : isZh
+              ? "IDE 2.9.0 独立账号隔离已生效（与 2.0 互不影响）· 点击可关闭隔离"
+              : "IDE 2.9.0 isolation active · Click to disable"
         : iso.mode === "isolated-pending-reload"
           ? isZh
             ? "隔离配置已开启 · 点击立即重载窗口生效（或管理隔离）"

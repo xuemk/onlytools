@@ -554,6 +554,9 @@ export interface IdeIsolationStatus {
   needsReload: boolean;
   tokenFilePresent?: boolean;
   authMissing?: boolean;
+  authRestricted?: boolean;
+  authFailureReason?: string | null;
+  verificationUrl?: string | null;
 }
 
 export interface CdpComposerBridgeStatus {

@@ -1221,17 +1221,38 @@ class OnlyToolsController implements vscode.Disposable {
             group: cfg.autoSwitchQuotaGroup,
             isZh: this.isZh(),
             performSwitch: async (accountId) => {
+              const preIso = await this.agyIsolation.getStatus().catch(() => null);
               const res = await this.agyIsolation.switchAccountIsolated(accountId);
-              if (
-                (res.method === "in-place-sync" || res.method === "hub-restart") &&
-                this.composerBridge.isConnected()
-              ) {
-                await this.composerBridge.refreshJetskiModels(res.email).catch(() => undefined);
+              const ok = res.method === "in-place-sync" || res.method === "hub-restart";
+              if (res.method === "auth-restricted") {
+                const reasonText = this.isZh()
+                  ? "需完成 Google 账号安全验证 (Verify your account)"
+                  : (res.authFailureMessage || "Google account verification required");
+                this.accountStore.updateQuotaSnapshot(accountId, {
+                  isForbidden: true,
+                  forbiddenReason: reasonText,
+                  quotaError: reasonText
+                });
+                return { switched: false, email: res.email };
               }
-              return {
-                switched: res.method === "in-place-sync" || res.method === "hub-restart",
-                email: res.email
-              };
+              if (ok) {
+                const uiRefresh = this.composerBridge.isConnected()
+                  ? await this.composerBridge.refreshJetskiModels(res.email).catch(() => ({
+                      refreshed: false as const,
+                      loginGateVisible: false,
+                      modelCount: 0
+                    }))
+                  : { refreshed: false as const, loginGateVisible: false, modelCount: 0 };
+                if (
+                  preIso?.authMissing ||
+                  preIso?.authRestricted ||
+                  uiRefresh.loginGateVisible ||
+                  res.method === "hub-restart"
+                ) {
+                  await this.reconnectIdeChatPanel(res.email).catch(() => undefined);
+                }
+              }
+              return { switched: ok, email: res.email };
             }
           });
           if (autoRes?.switched) {
@@ -1350,7 +1371,12 @@ class OnlyToolsController implements vscode.Disposable {
     });
     if (res.healed) {
       if (this.composerBridge.isConnected() && res.email) {
-        void this.composerBridge.refreshJetskiModels(res.email).catch(() => undefined);
+        const uiRefresh = await this.composerBridge
+          .refreshJetskiModels(res.email)
+          .catch(() => ({ refreshed: false as const, loginGateVisible: false, modelCount: 0 }));
+        if (uiRefresh.loginGateVisible) {
+          void this.reconnectIdeChatPanel(res.email).catch(() => undefined);
+        }
       }
       if (reason !== "startup") {
         const isZh = this.isZh();
@@ -1384,7 +1410,17 @@ class OnlyToolsController implements vscode.Disposable {
           const activeAcc = this.accountStore.getAccounts().find((a) => a.isCurrent);
           const expectedEmail = healedEmail || activeAcc?.email;
           if (expectedEmail) {
-            await this.agyIsolation.triggerInPlaceAuthSync(expectedEmail).catch(() => undefined);
+            const syncRes = await this.agyIsolation
+              .triggerInPlaceAuthSync(expectedEmail)
+              .catch(() => ({ synced: false }));
+            if (syncRes.synced && this.composerBridge.isConnected()) {
+              const uiRefresh = await this.composerBridge
+                .refreshJetskiModels(expectedEmail)
+                .catch(() => ({ refreshed: false as const, loginGateVisible: false, modelCount: 0 }));
+              if (uiRefresh.loginGateVisible) {
+                await this.reconnectIdeChatPanel(expectedEmail).catch(() => undefined);
+              }
+            }
           }
           await this.refreshAllViews();
         }
@@ -1695,6 +1731,31 @@ class OnlyToolsController implements vscode.Disposable {
     }
 
     if (iso.mode === "isolated-active") {
+      if (iso.authRestricted) {
+        const verifyBtn = isZh ? "打开 Google 验证" : "Verify Account";
+        const switchBtn = isZh ? "切换可用账号" : "Switch Account";
+        const disableBtn = isZh ? "关闭隔离" : "Disable Isolation";
+        const buttons = [
+          ...(iso.verificationUrl ? [verifyBtn] : []),
+          switchBtn,
+          disableBtn
+        ];
+        const choice = await vscode.window.showWarningMessage(
+          isZh
+            ? "隔离模式已开启，但当前账号触发了 Google 安全验证（VALIDATION_REQUIRED），无法直接登录 IDE。请完成验证或切换到其他正常账号。"
+            : "Isolation is active, but the current account requires Google verification (VALIDATION_REQUIRED). Verify it or switch to another account.",
+          { modal: true },
+          ...buttons
+        );
+        if (choice === verifyBtn && iso.verificationUrl && /^https:\/\//i.test(iso.verificationUrl)) {
+          await vscode.env.openExternal(vscode.Uri.parse(iso.verificationUrl));
+        } else if (choice === switchBtn) {
+          await this.handleHotSwitch(undefined, { forceReconnectPanel: true });
+        } else if (choice === disableBtn) {
+          await this.handleDisableIdeIsolation({ confirm: true });
+        }
+        return;
+      }
       if (iso.authMissing) {
         const restoreBtn = isZh ? "立即恢复登录" : "Restore Auth";
         const disableBtn = isZh ? "关闭隔离" : "Disable Isolation";
@@ -1758,21 +1819,65 @@ class OnlyToolsController implements vscode.Disposable {
     await this.handleEnableIdeIsolation();
   }
 
+  private async reconnectIdeChatPanel(expectedEmail?: string): Promise<{ modelCount: number }> {
+    try {
+      this.output.appendLine(
+        `[ui-sync] Triggering antigravity.reconnect to exit sign-in gate (${expectedEmail || "active"})`
+      );
+      await vscode.commands.executeCommand("antigravity.reconnect");
+    } catch (err) {
+      this.output.appendLine(
+        `[ui-sync] antigravity.reconnect failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return { modelCount: 0 };
+    }
+    await new Promise((r) => setTimeout(r, 950));
+    if (this.composerBridge.isConnected()) {
+      const retry = await this.composerBridge
+        .refreshJetskiModels(expectedEmail)
+        .catch(() => ({ refreshed: false as const, modelCount: 0 }));
+      return { modelCount: retry.modelCount ?? 0 };
+    }
+    return { modelCount: 0 };
+  }
+
   private async handleResyncIsolatedAuth(): Promise<void> {
     const isZh = this.isZh();
     const accounts = this.accountStore.getAccounts();
-    const targetId =
-      this.accountStore.getCurrentAccountId() ??
-      accounts.find((a) => !a.isDisabled)?.id ??
-      accounts[0]?.id;
-    if (!targetId) {
+    if (accounts.length === 0) {
       const msg = isZh
         ? "暂无已保存账号，请先点击「+」添加或「导入」账号。"
         : "No saved accounts yet. Click '+' or 'Import' first.";
       this.setBanner("info", msg);
       return;
     }
-    await this.handleHotSwitch(targetId);
+
+    const iso = await this.agyIsolation.getStatus().catch(() => null);
+    const curId = this.accountStore.getCurrentAccountId();
+    const curAcc = curId ? this.accountStore.getAccountById(curId) : undefined;
+    if (iso?.authRestricted || curAcc?.isForbidden) {
+      const healthy = accounts.filter(
+        (a) => !a.isDisabled && !a.isForbidden && a.id !== curId
+      );
+      if (healthy.length === 1) {
+        await this.handleHotSwitch(healthy[0].id, { forceReconnectPanel: true });
+        return;
+      }
+      if (healthy.length > 1) {
+        await this.handleHotSwitch(undefined, { forceReconnectPanel: true });
+        return;
+      }
+    }
+
+    const targetId =
+      curId ??
+      accounts.find((a) => !a.isDisabled && !a.isForbidden)?.id ??
+      accounts.find((a) => !a.isDisabled)?.id ??
+      accounts[0]?.id;
+    if (!targetId) {
+      return;
+    }
+    await this.handleHotSwitch(targetId, { forceReconnectPanel: true });
   }
 
   private async switchToAccountSilentForWarmup(accountId: string): Promise<{
@@ -1801,16 +1906,36 @@ class OnlyToolsController implements vscode.Disposable {
             : "Reload IDE window once to activate isolation before batch warmup."
         );
       }
-      if (this.accountStore.getCurrentAccountId() === accountId && !isoStatus.authMissing) {
+      if (
+        this.accountStore.getCurrentAccountId() === accountId &&
+        !isoStatus.authMissing &&
+        !isoStatus.authRestricted
+      ) {
         const cliAuth = await this.agyIsolation.readActiveCliLogAuth().catch(() => ({ email: null }));
         if (cliAuth.email && cliAuth.email.trim().toLowerCase() === acc.email.trim().toLowerCase()) {
           return { switched: true, email: acc.email };
         }
       }
       const res = await this.agyIsolation.switchAccountIsolated(accountId);
+      if (res.method === "auth-restricted") {
+        const reasonText = isZh
+          ? "需完成 Google 账号安全验证 (Verify your account)"
+          : (res.authFailureMessage || "Google account verification required");
+        this.accountStore.updateQuotaSnapshot(accountId, {
+          isForbidden: true,
+          forbiddenReason: reasonText,
+          quotaError: reasonText
+        });
+        return {
+          switched: false,
+          email: res.email,
+          error: reasonText
+        };
+      }
       return {
         switched: res.method === "in-place-sync" || res.method === "hub-restart",
-        email: res.email
+        email: res.email,
+        error: res.reason
       };
     }
 
@@ -2078,11 +2203,16 @@ class OnlyToolsController implements vscode.Disposable {
           stepLabel: isZh ? "正在切回原使用账号…" : "Restoring original account..."
         });
         try {
-          await this.switchToAccountSilentForWarmup(originAccountId);
-          if (this.composerBridge.isConnected()) {
+          const swBack = await this.switchToAccountSilentForWarmup(originAccountId);
+          if (swBack.switched && this.composerBridge.isConnected()) {
             const origAcc = this.accountStore.getAccountById(originAccountId);
             if (origAcc) {
-              await this.composerBridge.refreshJetskiModels(origAcc.email).catch(() => undefined);
+              const uiRefresh = await this.composerBridge
+                .refreshJetskiModels(origAcc.email)
+                .catch(() => ({ refreshed: false as const, loginGateVisible: false, modelCount: 0 }));
+              if (uiRefresh.loginGateVisible) {
+                await this.reconnectIdeChatPanel(origAcc.email).catch(() => undefined);
+              }
             }
           }
         } catch (restoreErr) {
@@ -2132,15 +2262,22 @@ class OnlyToolsController implements vscode.Disposable {
     }
   }
 
-  private async handleHotSwitch(accountId?: string): Promise<void> {
+  private async handleHotSwitch(
+    accountId?: string,
+    opts?: { forceReconnectPanel?: boolean }
+  ): Promise<void> {
     const isZh = this.isZh();
     let targetId = accountId;
     if (!targetId) {
       const accounts = this.accountStore.getAccounts().filter((a) => !a.isDisabled);
       const picked = await vscode.window.showQuickPick(
         accounts.map((a) => ({
-          label: `${a.isCurrent ? "$(check) " : ""}${a.email}`,
-          description: a.tier || "",
+          label: `${a.isCurrent ? "$(check) " : ""}${a.isForbidden ? "$(warning) " : ""}${a.email}`,
+          description: a.isForbidden
+            ? isZh
+              ? `${a.tier || ""} · 需验证`
+              : `${a.tier || ""} · Restricted`
+            : a.tier || "",
           detail: a.quotaGroups
             .map((g) => `${g.displayName}: 5h ${g.fiveHourPercent ?? "-"}% / Wk ${g.weeklyPercent ?? "-"}%`)
             .join(" | "),
@@ -2174,6 +2311,9 @@ class OnlyToolsController implements vscode.Disposable {
         }
       }
 
+      const wasAuthBroken = Boolean(
+        isoStatus.authMissing || isoStatus.authRestricted || opts?.forceReconnectPanel
+      );
       this.switchingAccountId = targetId;
       this.setBanner(
         "info",
@@ -2222,11 +2362,52 @@ class OnlyToolsController implements vscode.Disposable {
         });
       };
 
+      let restrictedFollowUp: {
+        email: string;
+        reasonText: string;
+        verificationUrl?: string;
+      } | null = null;
+
       try {
         const res = await this.agyIsolation.switchAccountIsolated(targetId, {
           onProgress: onStage
         });
-        if (res.method === "in-place-sync" || res.method === "hub-restart") {
+        if (res.method === "auth-restricted") {
+          const reasonText = isZh
+            ? "需完成 Google 账号安全验证 (Verify your account)"
+            : (res.authFailureMessage || "Google account verification required");
+          this.accountStore.updateQuotaSnapshot(targetId, {
+            isForbidden: true,
+            forbiddenReason: reasonText,
+            quotaError: reasonText
+          });
+          this.setComposerSwitchProgress(
+            {
+              phase: "error",
+              targetEmail: targetDisplay,
+              stepLabel: isZh ? `账号受限：${reasonText}` : `Account restricted: ${reasonText}`,
+              percent: 100,
+              updatedAt: Date.now()
+            },
+            3_500
+          );
+          const warnBanner = isZh
+            ? `切换未生效：${res.email} 触发 Google 安全验证（VALIDATION_REQUIRED），无法登录 IDE，请完成验证或切换其他账号`
+            : `${res.email} requires Google verification (VALIDATION_REQUIRED) and cannot sign into IDE.`;
+          this.setBanner("error", warnBanner);
+          restrictedFollowUp = {
+            email: res.email,
+            reasonText,
+            verificationUrl: res.verificationUrl
+          };
+        } else if (res.method === "in-place-sync" || res.method === "hub-restart") {
+          if (targetAccount?.isForbidden) {
+            this.accountStore.updateQuotaSnapshot(targetId, {
+              isForbidden: false,
+              forbiddenReason: "",
+              quotaError: undefined
+            });
+          }
           this.setComposerSwitchProgress({
             phase: "running",
             targetEmail: targetDisplay,
@@ -2239,10 +2420,16 @@ class OnlyToolsController implements vscode.Disposable {
           const uiRefresh = this.composerBridge.isConnected()
             ? await this.composerBridge
                 .refreshJetskiModels(res.email)
-                .catch(() => ({ refreshed: false as const, modelCount: 0 }))
-            : { refreshed: false as const, modelCount: 0 };
+                .catch(() => ({ refreshed: false as const, loginGateVisible: false, modelCount: 0 }))
+            : { refreshed: false as const, loginGateVisible: false, modelCount: 0 };
 
-          const syncedModelCount = uiRefresh.modelCount || res.modelCount || 0;
+          let reconnModelCount = 0;
+          if (wasAuthBroken || Boolean(uiRefresh.loginGateVisible) || res.method === "hub-restart") {
+            const reconn = await this.reconnectIdeChatPanel(res.email);
+            reconnModelCount = reconn.modelCount;
+          }
+
+          const syncedModelCount = reconnModelCount || uiRefresh.modelCount || res.modelCount || 0;
           const modelSuffix =
             syncedModelCount > 0
               ? isZh
@@ -2301,6 +2488,27 @@ class OnlyToolsController implements vscode.Disposable {
       } finally {
         this.switchingAccountId = null;
         await this.refreshAllViews();
+      }
+
+      if (restrictedFollowUp) {
+        const verifyUrl = restrictedFollowUp.verificationUrl;
+        const verifyBtn = isZh ? "打开 Google 验证" : "Verify Account";
+        const switchOtherBtn = isZh ? "切换其他可用账号" : "Switch Another Account";
+        const buttons = [
+          ...(verifyUrl && /^https:\/\//i.test(verifyUrl) ? [verifyBtn] : []),
+          switchOtherBtn
+        ];
+        const pick = await vscode.window.showWarningMessage(
+          isZh
+            ? `账号 ${restrictedFollowUp.email} 触发了 Google 安全验证（Verify your account），IDE 拒绝进入登录态并已停留在登录页。\n可前往完成验证，或直接切换到其他正常账号。`
+            : `Account ${restrictedFollowUp.email} requires Google verification (Verify your account) and cannot sign into IDE.\nComplete verification or switch to another healthy account.`,
+          ...buttons
+        );
+        if (pick === verifyBtn && verifyUrl && /^https:\/\//i.test(verifyUrl)) {
+          await vscode.env.openExternal(vscode.Uri.parse(verifyUrl));
+        } else if (pick === switchOtherBtn) {
+          await this.handleHotSwitch(undefined, { forceReconnectPanel: true });
+        }
       }
       return;
     }
@@ -2852,6 +3060,11 @@ class OnlyToolsController implements vscode.Disposable {
         break;
       case "resync-isolated-auth":
         await this.handleResyncIsolatedAuth();
+        break;
+      case "open-external-url":
+        if (typeof msg.url === "string" && /^https:\/\//i.test(msg.url.trim())) {
+          await vscode.env.openExternal(vscode.Uri.parse(msg.url.trim()));
+        }
         break;
       case "reload-window":
         await vscode.commands.executeCommand("workbench.action.reloadWindow");

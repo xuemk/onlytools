@@ -440,6 +440,7 @@ export class CdpComposerBridge implements vscode.Disposable {
 
   public async refreshJetskiModels(expectedEmail?: string): Promise<{
     refreshed: boolean;
+    loginGateVisible?: boolean;
     email?: string | null;
     tierName?: string | null;
     modelCount?: number;
@@ -449,6 +450,7 @@ export class CdpComposerBridge implements vscode.Disposable {
     }
     let summary: {
       refreshed: boolean;
+      loginGateVisible?: boolean;
       email?: string | null;
       tierName?: string | null;
       modelCount?: number;
@@ -467,6 +469,7 @@ export class CdpComposerBridge implements vscode.Disposable {
         const val = (res?.result as {
           value?: {
             refreshed?: boolean;
+            loginGateVisible?: boolean;
             email?: string | null;
             tierName?: string | null;
             modelCount?: number;
@@ -475,6 +478,7 @@ export class CdpComposerBridge implements vscode.Disposable {
         if (val?.refreshed && !summary.refreshed) {
           summary = {
             refreshed: true,
+            loginGateVisible: Boolean(val.loginGateVisible),
             email: val.email ?? null,
             tierName: val.tierName ?? null,
             modelCount: val.modelCount ?? 0
@@ -482,6 +486,8 @@ export class CdpComposerBridge implements vscode.Disposable {
           this.options.output.appendLine(
             `[cdp-composer] Refreshed Jetski UI models (email=${val.email || "-"}, tier=${val.tierName || "-"}, count=${val.modelCount ?? 0})`
           );
+        } else if (!summary.refreshed && val?.loginGateVisible) {
+          summary.loginGateVisible = true;
         }
       } catch (err) {
         this.options.output.appendLine(

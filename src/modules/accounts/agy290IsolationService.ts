@@ -70,6 +70,14 @@ export interface CliLogAuthState {
   fileTokenStorageActive: boolean;
   unauthenticated?: boolean;
   logoutRequested?: boolean;
+  authFailureReason?:
+    | "no-token"
+    | "ineligible"
+    | "verification-required"
+    | "tos-violation"
+    | "unauthenticated"
+    | null;
+  verificationUrl?: string | null;
 }
 
 export type IsolationHealReason = "startup" | "watcher" | "poll" | "focus" | "manual";
@@ -95,10 +103,17 @@ export type IsolationSwitchStage =
   | "restarting-hub"
   | "syncing-models";
 
+export type IsolationAuthFailureKind =
+  | "ineligible"
+  | "verification-required"
+  | "tos-violation"
+  | "missing-token"
+  | "unauthenticated";
+
 export interface IsolationSwitchResult {
   accountId: string;
   email: string;
-  method: "in-place-sync" | "hub-restart" | "reload-fallback";
+  method: "in-place-sync" | "hub-restart" | "reload-fallback" | "auth-restricted";
   reason?: string;
   killedPids: number[];
   newPids: number[];
@@ -107,6 +122,9 @@ export interface IsolationSwitchResult {
   userStatusSynced?: boolean;
   modelCount?: number;
   tierName?: string | null;
+  authFailureKind?: IsolationAuthFailureKind;
+  authFailureMessage?: string;
+  verificationUrl?: string;
 }
 
 export interface IsolationToggleResult {
@@ -355,7 +373,9 @@ export function parseCliLogAuthState(logTailText: string): CliLogAuthState {
       authMethod: null,
       fileTokenStorageActive: false,
       unauthenticated: false,
-      logoutRequested: false
+      logoutRequested: false,
+      authFailureReason: null,
+      verificationUrl: null
     };
   }
 
@@ -387,6 +407,7 @@ export function parseCliLogAuthState(logTailText: string): CliLogAuthState {
   let lastPositiveAuthPos = -1;
   let lastNegativeAuthPos = -1;
   let lastLogoutPos = -1;
+  let latestNegReason: CliLogAuthState["authFailureReason"] = null;
 
   const applyRegex = /applyAuthResult:\s*email=([^\s,;\r\n]*)(?:,\s*authMethod=([^\s,;\r\n]+))?/g;
   let match: RegExpExecArray | null;
@@ -428,6 +449,18 @@ export function parseCliLogAuthState(logTailText: string): CliLogAuthState {
   while ((match = negStatusRegex.exec(latestSection)) !== null) {
     if (match.index >= lastNegativeAuthPos) {
       lastNegativeAuthPos = match.index;
+      const line = match[0];
+      if (/reason=ineligible/i.test(line)) {
+        latestNegReason = "ineligible";
+      } else if (/reason=(?:verification_required|validation_required)/i.test(line)) {
+        latestNegReason = "verification-required";
+      } else if (/reason=tos_violation/i.test(line)) {
+        latestNegReason = "tos-violation";
+      } else if (/reason=no_token|has_token=false|You are not logged into Antigravity\./i.test(line)) {
+        latestNegReason = "no-token";
+      } else {
+        latestNegReason = "unauthenticated";
+      }
     }
   }
 
@@ -438,12 +471,49 @@ export function parseCliLogAuthState(logTailText: string): CliLogAuthState {
     }
   }
 
+  let lastValidationUrl: string | null = null;
+  let lastValidationPos = -1;
+  const valUrlRegex = /"validation_url"\s*:\s*"(https:\/\/[^"\s]+)"/gi;
+  while ((match = valUrlRegex.exec(latestSection)) !== null) {
+    if (match.index >= lastValidationPos) {
+      lastValidationPos = match.index;
+      lastValidationUrl = match[1].replace(/\\u0026/gi, "&");
+    }
+  }
+
+  let lastValidationReasonPos = -1;
+  const valReasonRegex = /"reason"\s*:\s*"VALIDATION_REQUIRED"/gi;
+  while ((match = valReasonRegex.exec(latestSection)) !== null) {
+    if (match.index >= lastValidationReasonPos) {
+      lastValidationReasonPos = match.index;
+    }
+  }
+
+  const unauthenticated = lastNegativeAuthPos >= 0 && lastNegativeAuthPos > lastPositiveAuthPos;
+  let authFailureReason: CliLogAuthState["authFailureReason"] = null;
+  let verificationUrl: string | null = null;
+  if (unauthenticated) {
+    authFailureReason = latestNegReason ?? "unauthenticated";
+    if (authFailureReason === "unauthenticated" && lastValidationReasonPos > lastPositiveAuthPos) {
+      authFailureReason = "verification-required";
+    }
+    if (
+      (authFailureReason === "ineligible" || authFailureReason === "verification-required") &&
+      lastValidationUrl &&
+      lastValidationPos > lastPositiveAuthPos
+    ) {
+      verificationUrl = lastValidationUrl;
+    }
+  }
+
   return {
     email: latestEmail,
     authMethod: latestMethod,
     fileTokenStorageActive,
-    unauthenticated: lastNegativeAuthPos >= 0 && lastNegativeAuthPos > lastPositiveAuthPos,
-    logoutRequested: lastLogoutPos >= 0 && lastLogoutPos > lastPositiveAuthPos
+    unauthenticated,
+    logoutRequested: lastLogoutPos >= 0 && lastLogoutPos > lastPositiveAuthPos,
+    authFailureReason,
+    verificationUrl
   };
 }
 
@@ -832,24 +902,200 @@ function extractEmailFromAuthStatusPayload(payload: unknown): string | null {
   return null;
 }
 
-function isAuthStatusExplicitlyUnauthenticated(payload: unknown): boolean {
-  if (!payload || typeof payload !== "object") {
-    return false;
-  }
-  const obj = payload as Record<string, unknown>;
-  if (obj.signedIn === false || obj.signed_in === false || obj.hasToken === false || obj.has_token === false || obj.valid === false) {
-    return true;
-  }
-  const errStr = JSON.stringify(obj).toLowerCase();
-  if (errStr.includes("not logged into antigravity") || errStr.includes("no stored token")) {
-    return true;
-  }
-  for (const key of ["authResult", "auth_result"]) {
-    if (isAuthStatusExplicitlyUnauthenticated(obj[key])) {
-      return true;
+export interface AuthStatusDiagnosis {
+  unauthenticated: boolean;
+  authRestricted: boolean;
+  authFailureKind?: IsolationAuthFailureKind;
+  uiMessage?: string;
+  verificationUrl?: string;
+  appealUrl?: string;
+  email: string | null;
+}
+
+function readFirstNonEmptyString(
+  obj: Record<string, unknown> | undefined | null,
+  keys: string[]
+): string | undefined {
+  if (!obj) return undefined;
+  for (const k of keys) {
+    const val = obj[k];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
     }
   }
-  return false;
+  return undefined;
+}
+
+/**
+ * Diagnoses both `antigravity.internal.getAuthStatus` summaries and raw `GetAuthStatus`
+ * Protobuf JSON responses (where proto3 omits `hasValidAuth: false` and sets
+ * `ineligible` / `verificationRequired` / `tosViolation`).
+ */
+export function parseAuthStatusDiagnosis(payload: unknown): AuthStatusDiagnosis {
+  const email = extractEmailFromAuthStatusPayload(payload);
+  if (!payload || typeof payload !== "object") {
+    return { unauthenticated: false, authRestricted: false, email };
+  }
+
+  const root = payload as Record<string, unknown>;
+  const candidates: Array<Record<string, unknown>> = [root];
+  for (const key of ["authResult", "auth_result"]) {
+    const nested = root[key];
+    if (nested && typeof nested === "object") {
+      candidates.push(nested as Record<string, unknown>);
+    }
+  }
+
+  for (const obj of candidates) {
+    const uiMessage = readFirstNonEmptyString(obj, ["uiMessage", "ui_message"]);
+    const failureDetails =
+      (obj.failureDetails && typeof obj.failureDetails === "object"
+        ? (obj.failureDetails as Record<string, unknown>)
+        : null) ??
+      (obj.failure_details && typeof obj.failure_details === "object"
+        ? (obj.failure_details as Record<string, unknown>)
+        : null);
+    const failureCaseRaw =
+      readFirstNonEmptyString(obj, ["failureCase", "failure_case"]) ??
+      readFirstNonEmptyString(failureDetails, ["case"]);
+    const failureValue =
+      failureDetails?.value && typeof failureDetails.value === "object"
+        ? (failureDetails.value as Record<string, unknown>)
+        : null;
+
+    const verifReqObj =
+      (obj.verificationRequired && typeof obj.verificationRequired === "object"
+        ? (obj.verificationRequired as Record<string, unknown>)
+        : null) ??
+      (obj.verification_required && typeof obj.verification_required === "object"
+        ? (obj.verification_required as Record<string, unknown>)
+        : null);
+    const ineligibleObj =
+      obj.ineligible && typeof obj.ineligible === "object"
+        ? (obj.ineligible as Record<string, unknown>)
+        : null;
+    const tosObj =
+      (obj.tosViolation && typeof obj.tosViolation === "object"
+        ? (obj.tosViolation as Record<string, unknown>)
+        : null) ??
+      (obj.tos_violation && typeof obj.tos_violation === "object"
+        ? (obj.tos_violation as Record<string, unknown>)
+        : null);
+
+    const topVerifUrl = readFirstNonEmptyString(obj, [
+      "verificationUrl",
+      "verification_url",
+      "validationUrl",
+      "validation_url"
+    ]);
+    const topAppealUrl = readFirstNonEmptyString(obj, ["appealUrl", "appeal_url"]);
+
+    if (failureCaseRaw === "verificationRequired" || verifReqObj) {
+      const verificationUrl =
+        readFirstNonEmptyString(verifReqObj ?? failureValue, [
+          "verificationUrl",
+          "verification_url",
+          "validationUrl",
+          "validation_url"
+        ]) ?? topVerifUrl;
+      return {
+        unauthenticated: true,
+        authRestricted: true,
+        authFailureKind: "verification-required",
+        uiMessage,
+        verificationUrl,
+        appealUrl: topAppealUrl,
+        email
+      };
+    }
+
+    if (failureCaseRaw === "ineligible" || ineligibleObj) {
+      const verificationUrl =
+        readFirstNonEmptyString(ineligibleObj ?? failureValue, [
+          "verificationUrl",
+          "verification_url",
+          "validationUrl",
+          "validation_url"
+        ]) ?? topVerifUrl;
+      return {
+        unauthenticated: true,
+        authRestricted: true,
+        authFailureKind: "ineligible",
+        uiMessage,
+        verificationUrl,
+        appealUrl: topAppealUrl,
+        email
+      };
+    }
+
+    if (failureCaseRaw === "tosViolation" || tosObj) {
+      const appealUrl =
+        readFirstNonEmptyString(tosObj ?? failureValue, ["appealUrl", "appeal_url"]) ??
+        topAppealUrl;
+      return {
+        unauthenticated: true,
+        authRestricted: true,
+        authFailureKind: "tos-violation",
+        uiMessage,
+        verificationUrl: topVerifUrl ?? appealUrl,
+        appealUrl,
+        email
+      };
+    }
+
+    if (
+      uiMessage &&
+      obj.hasValidAuth !== true &&
+      obj.has_valid_auth !== true &&
+      /verify your account|not eligible for antigravity|validation_required/i.test(uiMessage)
+    ) {
+      return {
+        unauthenticated: true,
+        authRestricted: true,
+        authFailureKind: "ineligible",
+        uiMessage,
+        verificationUrl: topVerifUrl ?? topAppealUrl,
+        appealUrl: topAppealUrl,
+        email
+      };
+    }
+  }
+
+  for (const obj of candidates) {
+    if (
+      obj.signedIn === false ||
+      obj.signed_in === false ||
+      obj.hasToken === false ||
+      obj.has_token === false ||
+      obj.valid === false ||
+      obj.hasValidAuth === false ||
+      obj.has_valid_auth === false
+    ) {
+      return {
+        unauthenticated: true,
+        authRestricted: false,
+        authFailureKind: "unauthenticated",
+        uiMessage: readFirstNonEmptyString(obj, ["uiMessage", "ui_message"]),
+        email
+      };
+    }
+  }
+
+  const errStr = JSON.stringify(root).toLowerCase();
+  if (errStr.includes("not logged into antigravity") || errStr.includes("no stored token")) {
+    return {
+      unauthenticated: true,
+      authRestricted: false,
+      authFailureKind: "missing-token",
+      email
+    };
+  }
+
+  return { unauthenticated: false, authRestricted: false, email };
+}
+
+function isAuthStatusExplicitlyUnauthenticated(payload: unknown): boolean {
+  return parseAuthStatusDiagnosis(payload).unauthenticated;
 }
 
 function defaultHasAgyExtension(): boolean {
@@ -1136,8 +1382,18 @@ export class Agy290IsolationService {
       needsReload = serverArgsConfigured || envAppliedInProcess || hasIsolatedRunningHub;
     }
 
+    const isRestrictedReason =
+      cliAuth.authFailureReason === "ineligible" ||
+      cliAuth.authFailureReason === "verification-required" ||
+      cliAuth.authFailureReason === "tos-violation";
+    const authRestricted =
+      mode === "isolated-active" &&
+      tokenFilePresent &&
+      Boolean(cliAuth.unauthenticated) &&
+      isRestrictedReason;
     const authMissing =
-      mode === "isolated-active" && (!tokenFilePresent || Boolean(cliAuth.unauthenticated));
+      mode === "isolated-active" &&
+      (!tokenFilePresent || (Boolean(cliAuth.unauthenticated) && !isRestrictedReason));
 
     return {
       isIde290,
@@ -1150,7 +1406,10 @@ export class Agy290IsolationService {
       isolatedEmail,
       needsReload,
       tokenFilePresent,
-      authMissing
+      authMissing,
+      authRestricted,
+      authFailureReason: cliAuth.unauthenticated ? (cliAuth.authFailureReason ?? null) : null,
+      verificationUrl: authRestricted ? (cliAuth.verificationUrl ?? null) : null
     };
   }
 
@@ -1414,16 +1673,33 @@ export class Agy290IsolationService {
     };
   }
 
-  private async tryInPlaceGetAuthStatusSync(
-    expectedEmail: string
-  ): Promise<{ synced: boolean; confirmed: boolean; cliLogEmail: string | null }> {
+  private async tryInPlaceGetAuthStatusSync(expectedEmail: string): Promise<{
+    synced: boolean;
+    confirmed: boolean;
+    cliLogEmail: string | null;
+    authRestricted?: boolean;
+    authFailureKind?: IsolationAuthFailureKind;
+    authFailureMessage?: string;
+    verificationUrl?: string;
+  }> {
     const targetLower = expectedEmail.toLowerCase();
     try {
       const raw1 = await this.deps.triggerGetAuthStatus();
-      const email1 = extractEmailFromAuthStatusPayload(raw1);
-      const unauth1 = isAuthStatusExplicitlyUnauthenticated(raw1);
-      if (!unauth1 && email1 && email1.toLowerCase() === targetLower) {
-        return { synced: true, confirmed: true, cliLogEmail: email1 };
+      const diag1 = parseAuthStatusDiagnosis(raw1);
+      if (diag1.authRestricted) {
+        const cliAuth = await this.readActiveCliLogAuth();
+        return {
+          synced: false,
+          confirmed: false,
+          cliLogEmail: diag1.email ?? cliAuth.email ?? null,
+          authRestricted: true,
+          authFailureKind: diag1.authFailureKind,
+          authFailureMessage: diag1.uiMessage,
+          verificationUrl: diag1.verificationUrl ?? diag1.appealUrl ?? cliAuth.verificationUrl ?? undefined
+        };
+      }
+      if (!diag1.unauthenticated && diag1.email && diag1.email.toLowerCase() === targetLower) {
+        return { synced: true, confirmed: true, cliLogEmail: diag1.email };
       }
 
       // Brief settle window in case agy.exe updates auth state right after syncWithStoredToken
@@ -1438,19 +1714,35 @@ export class Agy290IsolationService {
       }
       const cliAuth = await this.readActiveCliLogAuth();
       const latestRaw = !rpc2Failed && raw2 !== undefined ? raw2 : raw1;
-      const latestUnauth = isAuthStatusExplicitlyUnauthenticated(latestRaw);
-      if (latestUnauth) {
+      const latestDiag = parseAuthStatusDiagnosis(latestRaw);
+      if (latestDiag.authRestricted) {
+        return {
+          synced: false,
+          confirmed: false,
+          cliLogEmail: latestDiag.email ?? cliAuth.email ?? null,
+          authRestricted: true,
+          authFailureKind: latestDiag.authFailureKind,
+          authFailureMessage: latestDiag.uiMessage,
+          verificationUrl:
+            latestDiag.verificationUrl ??
+            latestDiag.appealUrl ??
+            cliAuth.verificationUrl ??
+            undefined
+        };
+      }
+      if (latestDiag.unauthenticated || isAuthStatusExplicitlyUnauthenticated(latestRaw)) {
         return { synced: false, confirmed: false, cliLogEmail: cliAuth.email };
       }
       const detectedEmail =
-        extractEmailFromAuthStatusPayload(raw2) ?? email1 ?? cliAuth.email ?? null;
+        extractEmailFromAuthStatusPayload(raw2) ?? diag1.email ?? cliAuth.email ?? null;
       if (detectedEmail && detectedEmail.toLowerCase() !== targetLower) {
         return { synced: false, confirmed: false, cliLogEmail: detectedEmail };
       }
       const matched = Boolean(detectedEmail && detectedEmail.toLowerCase() === targetLower);
       const accepted =
         matched ||
-        (!latestUnauth && ((raw2 !== undefined && raw2 !== null) || (raw1 !== undefined && raw1 !== null)));
+        (!latestDiag.unauthenticated &&
+          ((raw2 !== undefined && raw2 !== null) || (raw1 !== undefined && raw1 !== null)));
       return {
         synced: accepted,
         confirmed: matched,
@@ -1548,6 +1840,24 @@ export class Agy290IsolationService {
       // First try zero-kill in-place sync via agy.exe GetAuthStatus -> syncWithStoredToken
       options?.onProgress?.("syncing-auth");
       const inPlace = await this.tryInPlaceGetAuthStatusSync(email);
+      if (inPlace.authRestricted) {
+        this.outputLog?.(
+          `[Agy290Isolation] Account ${email} rejected by GetAuthStatus (${inPlace.authFailureKind || "restricted"})`
+        );
+        return {
+          accountId,
+          email,
+          method: "auth-restricted",
+          reason: inPlace.authFailureKind || "auth_restricted",
+          killedPids: [],
+          newPids: [],
+          confirmed: false,
+          cliLogEmail: inPlace.cliLogEmail,
+          authFailureKind: inPlace.authFailureKind,
+          authFailureMessage: inPlace.authFailureMessage,
+          verificationUrl: inPlace.verificationUrl
+        };
+      }
       if (inPlace.synced) {
         options?.onProgress?.("syncing-models");
         const usSettle = await this.waitForIsolatedHubUserStatusSettle(email);

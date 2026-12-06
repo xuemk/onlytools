@@ -1363,6 +1363,7 @@ export class SessionService {
         }
 
         const stepDeadline = Date.now() + stepTimeoutMs;
+        let firstReplyAt = 0;
         while (Date.now() < stepDeadline) {
           if (params.shouldCancel?.()) {
             throw new Error("warmup_cancelled");
@@ -1384,10 +1385,18 @@ export class SessionService {
                 st?.plannerResponse?.thinking
             )
           );
-          const allSettled =
-            steps.length >= 2 &&
-            !steps.some((st) => /RUNNING|PENDING|IN_PROGRESS/i.test(st?.status || ""));
-          if (hasReply || allSettled) {
+          const anyActive = steps.some((st) =>
+            /RUNNING|PENDING|IN_PROGRESS/i.test(st?.status || "")
+          );
+          const allSettled = steps.length >= 2 && !anyActive;
+          if (hasReply && firstReplyAt === 0) {
+            firstReplyAt = Date.now();
+          }
+          if (
+            (hasReply && !anyActive) ||
+            allSettled ||
+            (hasReply && Date.now() - firstReplyAt >= Math.min(2_500, pollIntervalMs * 4))
+          ) {
             completedTurn = true;
             break;
           }
@@ -1402,10 +1411,30 @@ export class SessionService {
           await this.lsClient
             .callJsonRpc("CancelCascadeInvocation", { cascadeId: activeCascadeId }, endpoint, 3_000)
             .catch(() => undefined);
+          await new Promise((r) => setTimeout(r, Math.min(250, pollIntervalMs)));
         }
-        await this.lsClient
-          .callJsonRpc("DeleteCascadeTrajectory", { cascadeId: activeCascadeId }, endpoint, 5_000)
-          .catch(() => undefined);
+        const convDbPath = path.join(this.paths.ideConversationsDir, `${activeCascadeId}.db`);
+        const retryDelayMs = Math.min(350, Math.max(10, pollIntervalMs * 2));
+        for (let attempt = 0; attempt < 3; attempt++) {
+          let rpcOk = false;
+          try {
+            await this.lsClient.callJsonRpc(
+              "DeleteCascadeTrajectory",
+              { cascadeId: activeCascadeId },
+              endpoint,
+              5_000
+            );
+            rpcOk = true;
+          } catch {
+            rpcOk = false;
+          }
+          if (rpcOk && !fs.existsSync(convDbPath)) {
+            break;
+          }
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, retryDelayMs));
+          }
+        }
         this.titleMap.delete(activeCascadeId);
       }
     }

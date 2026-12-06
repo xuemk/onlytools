@@ -3037,6 +3037,235 @@ test("25. Native G+C batch quota warmup: timer detection, model planning, LS lif
   assert.ok(extSrc.includes("warmupCurrentAccountViaNativeCascade"));
 });
 
+test("26. Auth restriction diagnosis (VALIDATION_REQUIRED), login-gate reconnect & warmup delete retry", async () => {
+  // 26A: parseAuthStatusDiagnosis catches proto3 ineligible / verificationRequired / hasValidAuth=false
+  const rawIneligible = {
+    authResult: {
+      uiMessage:
+        "Your current account is not eligible for Antigravity. Verify your account to continue.",
+      ineligible: {
+        verificationUrl:
+          "https://accounts.google.com/v3/signin/continue?plt=abc&continue=https://developers.google.com"
+      }
+    }
+  };
+  const diagIneligible = mod.parseAuthStatusDiagnosis(rawIneligible);
+  assert.equal(diagIneligible.unauthenticated, true);
+  assert.equal(diagIneligible.authRestricted, true);
+  assert.equal(diagIneligible.authFailureKind, "ineligible");
+  assert.equal(
+    diagIneligible.verificationUrl,
+    "https://accounts.google.com/v3/signin/continue?plt=abc&continue=https://developers.google.com"
+  );
+
+  const diagVerifReq = mod.parseAuthStatusDiagnosis({
+    hasValidAuth: false,
+    failureCase: "verificationRequired",
+    verificationUrl: "https://accounts.google.com/verify"
+  });
+  assert.equal(diagVerifReq.unauthenticated, true);
+  assert.equal(diagVerifReq.authRestricted, true);
+  assert.equal(diagVerifReq.authFailureKind, "verification-required");
+  assert.equal(diagVerifReq.verificationUrl, "https://accounts.google.com/verify");
+
+  const diagFalse = mod.parseAuthStatusDiagnosis({ hasValidAuth: false });
+  assert.equal(diagFalse.unauthenticated, true);
+  assert.equal(diagFalse.authRestricted, false);
+
+  const diagOk = mod.parseAuthStatusDiagnosis({ authResult: { hasValidAuth: true } });
+  assert.equal(diagOk.unauthenticated, false);
+  assert.equal(diagOk.authRestricted, false);
+
+  const diagSimple = mod.parseAuthStatusDiagnosis({ email: "ok@example.com" });
+  assert.equal(diagSimple.unauthenticated, false);
+  assert.equal(diagSimple.authRestricted, false);
+
+  // 26B: parseCliLogAuthState, getStatus(), and switchAccountIsolated distinguish authRestricted vs authMissing
+  const fakeHome = fs.mkdtempSync(path.join(testTmpRoot, "iso-restricted-"));
+  const paths = mod.resolveOnlyToolsPaths(fakeHome);
+  fs.mkdirSync(paths.ideAppDataDir, { recursive: true });
+  const cliLogPath = path.join(paths.ideAppDataDir, "cli.log");
+
+  const restrictedLog = [
+    "Starting language server process with pid 7701",
+    "Using file-based token storage because AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set",
+    "[auth-status] ms=1038 reason=ineligible rpc=get_auth_status valid=false",
+    '"reason": "VALIDATION_REQUIRED",',
+    '"validation_url": "https://accounts.google.com/v3/signin/continue?plt=xyz\\u0026continue=x"'
+  ].join("\n");
+  const parsedRestricted = mod.parseCliLogAuthState(restrictedLog);
+  assert.equal(parsedRestricted.unauthenticated, true);
+  assert.equal(parsedRestricted.authFailureReason, "ineligible");
+  assert.equal(
+    parsedRestricted.verificationUrl,
+    "https://accounts.google.com/v3/signin/continue?plt=xyz&continue=x"
+  );
+
+  const store = new mod.AccountStore(paths);
+  const accBad = await store.upsertAccount({
+    email: "restricted@example.com",
+    accessToken: "ya29.restricted",
+    refreshToken: "1//restricted",
+    expiryTimestamp: Math.floor(Date.now() / 1000) + 3600,
+    source: "oauth"
+  });
+
+  const prevEnv = process.env[mod.AGY_FORCE_FILE_ENV];
+  try {
+    process.env[mod.AGY_FORCE_FILE_ENV] = "true";
+    let killCount = 0;
+    const iso = new mod.Agy290IsolationService(paths, store, {
+      getConfigServerArgs: () => ["--app_data_dir=antigravity-ide"],
+      updateConfigServerArgs: async () => undefined,
+      hasAgyExtension: () => true,
+      executeReloadWindow: async () => undefined,
+      queryHubProcesses: async () => [
+        {
+          pid: 901,
+          parentPid: 10001,
+          commandLine: "agy.exe --hub --app_data_dir=antigravity-ide",
+          appDataDir: "antigravity-ide",
+          isIsolated: true
+        }
+      ],
+      killPid: async () => {
+        killCount += 1;
+      },
+      triggerGetAuthStatus: async () => rawIneligible,
+      now: () => 1_796_560_000_000,
+      sleep: async () => undefined,
+      currentProcessPid: 10001,
+      env: process.env
+    });
+
+    await iso.setConfigEnabled(true);
+    await iso.writeAccountToIsolatedTokenFile(accBad.account.id);
+    fs.writeFileSync(cliLogPath, restrictedLog, "utf8");
+
+    const statusRestricted = await iso.getStatus();
+    assert.equal(statusRestricted.mode, "isolated-active");
+    assert.equal(statusRestricted.tokenFilePresent, true);
+    assert.equal(statusRestricted.authRestricted, true);
+    assert.equal(statusRestricted.authMissing, false);
+    assert.equal(
+      statusRestricted.verificationUrl,
+      "https://accounts.google.com/v3/signin/continue?plt=xyz&continue=x"
+    );
+
+    const swRestricted = await iso.switchAccountIsolated(accBad.account.id);
+    assert.equal(swRestricted.method, "auth-restricted");
+    assert.equal(swRestricted.authFailureKind, "ineligible");
+    assert.equal(killCount, 0);
+    assert.equal(
+      swRestricted.verificationUrl,
+      "https://accounts.google.com/v3/signin/continue?plt=abc&continue=https://developers.google.com"
+    );
+
+    // Genuine missing-token / reason=no_token still surfaces authMissing=true, authRestricted=false
+    fs.writeFileSync(
+      cliLogPath,
+      [
+        "Starting language server process with pid 7702",
+        "[auth-status] reason=no_token rpc=get_auth_status valid=false"
+      ].join("\n"),
+      "utf8"
+    );
+    const statusMissing = await iso.getStatus();
+    assert.equal(statusMissing.authMissing, true);
+    assert.equal(statusMissing.authRestricted, false);
+  } finally {
+    if (prevEnv === undefined) delete process.env[mod.AGY_FORCE_FILE_ENV];
+    else process.env[mod.AGY_FORCE_FILE_ENV] = prevEnv;
+  }
+
+  // 26C: Warmup waits for RUNNING steps to settle and retries DeleteCascadeTrajectory on file-in-use errors
+  const nowMs = Date.parse("2026-12-06T12:00:00Z");
+  const rollingIso = new Date(nowMs + 5 * 3600 * 1000).toISOString();
+  let stepPollCount = 0;
+  let deleteAttempts = 0;
+  const mockWarmupLs = {
+    discoverAllIdeEndpoints: async () => [
+      { pid: 9901, port: 49998, protocol: "http", csrfToken: "t", persistentMode: true, isExtensionHostLs: true, commandLine: "agy.exe --hub" }
+    ],
+    callJsonRpc: async (method, body) => {
+      if (method === "GetUserStatus") {
+        return {
+          userStatus: {
+            email: "retry@example.com",
+            cascadeModelConfigData: {
+              clientModelConfigs: [
+                { label: "Gemini 4 Hydrogen", modelOrAlias: { model: "MODEL_HYDROGEN" }, quotaInfo: { remainingFraction: 1, resetTime: rollingIso } }
+              ]
+            }
+          }
+        };
+      }
+      if (method === "StartCascade") {
+        return { cascadeId: body.cascadeId };
+      }
+      if (method === "SendUserCascadeMessage") {
+        return {};
+      }
+      if (method === "GetCascadeTrajectorySteps") {
+        stepPollCount += 1;
+        if (stepPollCount === 1) {
+          return {
+            steps: [
+              { userInput: { userResponse: "Reply with 1 only." }, status: "DONE" },
+              { plannerResponse: { response: "1" }, status: "RUNNING" }
+            ]
+          };
+        }
+        return {
+          steps: [
+            { userInput: { userResponse: "Reply with 1 only." }, status: "DONE" },
+            { plannerResponse: { response: "1" }, status: "DONE" }
+          ]
+        };
+      }
+      if (method === "DeleteCascadeTrajectory") {
+        deleteAttempts += 1;
+        if (deleteAttempts === 1) {
+          throw new Error("The process cannot access the file because it is being used by another process.");
+        }
+        return {};
+      }
+      return {};
+    }
+  };
+  const retryPaths = mod.resolveOnlyToolsPaths(path.join(testTmpRoot, "home-warmup-retry"));
+  const retrySessionSvc = new mod.SessionService(
+    retryPaths,
+    mockWarmupLs,
+    { isAvailable: () => false },
+    createSilentOutput()
+  );
+  const retryWarmupRes = await retrySessionSvc.warmupCurrentAccountViaNativeCascade({
+    expectedEmail: "retry@example.com",
+    mode: "gemini",
+    forceSendWhenTicking: true,
+    pollIntervalMs: 5,
+    stepTimeoutMs: 1000,
+    nowMs
+  });
+  assert.deepEqual(retryWarmupRes.triggeredBuckets, ["gemini"]);
+  assert.equal(stepPollCount, 2);
+  assert.equal(deleteAttempts, 2);
+
+  // 26D: Source wiring & zero innerHTML checks
+  const sidebarSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/webview/sidebarApp.ts"), "utf8");
+  const composerSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/webview/composerInject.ts"), "utf8");
+  const extSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/extension.ts"), "utf8");
+  assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(sidebarSrc), false);
+  assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(composerSrc), false);
+  assert.ok(sidebarSrc.includes("authRestricted"));
+  assert.ok(sidebarSrc.includes("open-external-url"));
+  assert.ok(composerSrc.includes("isJetskiLoginGateVisible"));
+  assert.ok(composerSrc.includes("loginGateVisible"));
+  assert.ok(extSrc.includes("antigravity.reconnect"));
+  assert.ok(extSrc.includes('"auth-restricted"'));
+});
+
 test.after(() => {
   fs.rmSync(testTmpRoot, { recursive: true, force: true });
 });
