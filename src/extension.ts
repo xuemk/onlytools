@@ -1031,8 +1031,8 @@ class OnlyToolsController implements vscode.Disposable {
       await this.accountStore.updateAccountTokens(accountId, refreshed);
     }
 
-    const preservePriorTosRestriction = Boolean(
-      acc.isForbidden && isTosDisabledReasonText(acc.forbiddenReason || acc.quotaError)
+    const preservePriorTosRestriction = isTosDisabledReasonText(
+      acc.forbiddenReason || acc.quotaError
     );
     const remote = await fetchAccountQuotaRemote(accessToken, acc.projectId);
     const remoteRestrictedReason = remote.isForbidden
@@ -1073,11 +1073,17 @@ class OnlyToolsController implements vscode.Disposable {
       await this.refreshSingleAccountQuota(accountId);
       const updated = this.accountStore.getAccountById(accountId);
       if (updated?.quotaError || updated?.isForbidden) {
+        const errDetail = updated.forbiddenReason || updated.quotaError || "";
+        const tosHint = isTosDisabledReasonText(errDetail)
+          ? isZh
+            ? "（如需验证是否已解封，请点卡片上的「复测」或「重登」）"
+            : ' (click "Retest" or "Re-Auth" on the card to verify recovery)'
+          : "";
         this.setBanner(
           "error",
           isZh
-            ? `刷新 ${acc.email} 完成，但存在异常：${updated.forbiddenReason || updated.quotaError}`
-            : `Refreshed ${acc.email} with error: ${updated.forbiddenReason || updated.quotaError}`,
+            ? `刷新 ${acc.email} 完成，但存在异常：${errDetail}${tosHint}`
+            : `Refreshed ${acc.email} with error: ${errDetail}${tosHint}`,
           { skipRefresh: true }
         );
       } else {
@@ -2381,6 +2387,270 @@ class OnlyToolsController implements vscode.Disposable {
     }
   }
 
+  private async handleRetestRestrictedAccount(accountId: string): Promise<void> {
+    const isZh = this.isZh();
+    if (this.warmupProgress?.running) {
+      this.setBanner(
+        "info",
+        isZh
+          ? "当前已有批量唤醒或复测任务正在进行，请等待完成后再试。"
+          : "A warmup or retest operation is already in progress."
+      );
+      return;
+    }
+    if (this.switchingAccountId) {
+      this.setBanner(
+        "info",
+        isZh ? "正在切换账号中，请稍候再发起复测。" : "Account switch in progress; please wait."
+      );
+      return;
+    }
+
+    const acc = this.accountStore.getAccountById(accountId);
+    if (!acc || acc.isDisabled) {
+      return;
+    }
+
+    if (this.activeCascadeIds.length > 0) {
+      const continueBtn = isZh ? "继续复测" : "Continue";
+      const pick = await vscode.window.showWarningMessage(
+        isZh
+          ? "检测到当前 IDE 有正在生成的对话任务，切换账号复测可能中断当前回复。确定继续吗？"
+          : "An active conversation appears to be running in IDE. Switching accounts to retest may interrupt it. Continue?",
+        { modal: true },
+        continueBtn
+      );
+      if (pick !== continueBtn) {
+        return;
+      }
+    }
+
+    const lsEp = await this.lsClient.getPreferredEndpoint(true).catch(() => null);
+    if (!lsEp) {
+      const msg = isZh
+        ? "未检测到运行中的 Antigravity IDE 后台服务，无法通过客户端原生通道复测账号。"
+        : "Antigravity IDE Language Server is offline; cannot run native client retest.";
+      this.setBanner("error", msg);
+      void vscode.window.showErrorMessage(msg);
+      return;
+    }
+
+    const originAccountId = this.accountStore.getCurrentAccountId();
+    const workspaceUris = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.toString());
+
+    this.warmupCancelRequested = false;
+    this.warmupProgress = {
+      running: true,
+      completed: 0,
+      total: 1,
+      currentAccountId: acc.id,
+      currentEmail: acc.email,
+      stepLabel: isZh
+        ? `准备复测受限账号 ${acc.email}（原生客户端通道）…`
+        : `Preparing native retest for ${acc.email}...`,
+      succeeded: 0,
+      skipped: 0,
+      failed: 0
+    };
+    this.pushQuotaRefreshUiPatch();
+
+    const updateRetestProgress = (patch: Partial<BatchWarmupProgress>) => {
+      if (!this.warmupProgress) return;
+      this.warmupProgress = { ...this.warmupProgress, ...patch };
+      this.pushQuotaRefreshUiPatch();
+    };
+
+    let recovered = false;
+    let stillRestrictedMsg = "";
+    let transientErrMsg = "";
+    let wasAuthBrokenDuringTest = false;
+
+    try {
+      this.switchingAccountId = acc.id;
+      updateRetestProgress({
+        stepLabel: isZh
+          ? `正在复测 ${acc.email} · 切换并验证登录态…`
+          : `Retesting ${acc.email} · Switching & checking auth...`
+      });
+
+      const swRes = await this.switchToAccountSilentForWarmup(acc.id);
+      this.switchingAccountId = null;
+      if (!swRes.switched) {
+        wasAuthBrokenDuringTest = true;
+        throw new Error(swRes.error || "switch_failed");
+      }
+
+      if (!this.warmupCancelRequested) {
+        updateRetestProgress({
+          stepLabel: isZh
+            ? `正在复测 ${acc.email} · 发送原生测试对话…`
+            : `Retesting ${acc.email} · Sending native test turn...`
+        });
+
+        let warmRes = await this.sessionService.warmupCurrentAccountViaNativeCascade({
+          expectedEmail: acc.email,
+          storedAccount: this.accountStore.getAccountById(acc.id) ?? acc,
+          mode: "gemini",
+          forceSendWhenTicking: true,
+          workspaceUris,
+          shouldCancel: () => this.warmupCancelRequested,
+          onSubStep: (sub) => {
+            updateRetestProgress({
+              stepLabel: isZh ? `复测 ${acc.email} · ${sub}` : `Retesting ${acc.email} · ${sub}`
+            });
+          }
+        });
+        if (!this.warmupCancelRequested && warmRes.triggeredBuckets.length === 0) {
+          warmRes = await this.sessionService.warmupCurrentAccountViaNativeCascade({
+            expectedEmail: acc.email,
+            storedAccount: this.accountStore.getAccountById(acc.id) ?? acc,
+            mode: "gc",
+            forceSendWhenTicking: true,
+            workspaceUris,
+            shouldCancel: () => this.warmupCancelRequested,
+            onSubStep: (sub) => {
+              updateRetestProgress({
+                stepLabel: isZh ? `复测 ${acc.email} · ${sub}` : `Retesting ${acc.email} · ${sub}`
+              });
+            }
+          });
+        }
+
+        if (!this.warmupCancelRequested) {
+          if (warmRes.triggeredBuckets.length === 0) {
+            throw new Error("no_available_model_for_retest");
+          }
+
+          updateRetestProgress({
+            stepLabel: isZh
+              ? `复测 ${acc.email} 已获回复 · 正在刷新配额与状态…`
+              : `Test reply received for ${acc.email} · Refreshing quota...`
+          });
+
+          // Clear prior restriction only after real native Cascade reply, then verify quota API
+          this.accountStore.updateQuotaSnapshot(acc.id, {
+            isForbidden: false,
+            forbiddenReason: "",
+            quotaError: undefined
+          });
+          await this.refreshSingleAccountQuota(acc.id).catch(() => undefined);
+          await this.refreshCurrentAccountLive(acc.email).catch(() => undefined);
+
+          const after = this.accountStore.getAccountById(acc.id);
+          if (after && isAccountRestrictedRecord(after)) {
+            stillRestrictedMsg =
+              after.forbiddenReason ||
+              after.quotaError ||
+              (isZh ? "账号仍处于受限状态" : "Account still restricted");
+          } else {
+            recovered = true;
+          }
+        }
+      }
+    } catch (err) {
+      this.switchingAccountId = null;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg !== "warmup_cancelled" && !this.warmupCancelRequested) {
+        const restrictedInfo = isAccountRestrictionErrorMessage(msg);
+        if (restrictedInfo.restricted) {
+          const friendly = isZh
+            ? restrictedInfo.zhLabel || msg
+            : restrictedInfo.enLabel || msg;
+          this.accountStore.updateQuotaSnapshot(acc.id, {
+            isForbidden: true,
+            forbiddenReason: friendly,
+            quotaError: friendly
+          });
+          stillRestrictedMsg = friendly;
+          this.output.appendLine(`[retest] Account still restricted for ${acc.email}: ${msg}`);
+        } else {
+          transientErrMsg = msg;
+          this.output.appendLine(`[retest] Retest failed for ${acc.email}: ${msg}`);
+        }
+      }
+    } finally {
+      this.switchingAccountId = null;
+      const wasCancelled = this.warmupCancelRequested;
+      let restoredOk = true;
+      if (originAccountId && this.accountStore.getCurrentAccountId() !== originAccountId) {
+        updateRetestProgress({
+          stepLabel: isZh ? "正在切回原使用账号…" : "Restoring original account..."
+        });
+        try {
+          const swBack = await this.switchToAccountSilentForWarmup(originAccountId);
+          if (swBack.switched) {
+            const origAcc = this.accountStore.getAccountById(originAccountId);
+            if (origAcc) {
+              const uiRefresh = this.composerBridge.isConnected()
+                ? await this.composerBridge
+                    .refreshJetskiModels(origAcc.email)
+                    .catch(() => ({ refreshed: false as const, loginGateVisible: false, modelCount: 0 }))
+                : { refreshed: false as const, loginGateVisible: false, modelCount: 0 };
+              if (wasAuthBrokenDuringTest || uiRefresh.loginGateVisible) {
+                await this.reconnectIdeChatPanel(origAcc.email).catch(() => undefined);
+              }
+            }
+          } else {
+            restoredOk = false;
+          }
+        } catch (restoreErr) {
+          restoredOk = false;
+          this.output.appendLine(
+            `[retest] Failed to restore original account: ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`
+          );
+        }
+      }
+
+      this.warmupProgress = null;
+      this.warmupCancelRequested = false;
+
+      const restoreNote = !restoredOk
+        ? isZh
+          ? "（注意：原账号回切失败，请手动点切换）"
+          : " (Warning: failed to restore original account)"
+        : originAccountId && originAccountId !== acc.id
+          ? isZh
+            ? "（已切回原账号）"
+            : " (original account restored)"
+          : "";
+
+      if (wasCancelled) {
+        this.setBanner(
+          "info",
+          isZh
+            ? `已取消复测 ${acc.email}${restoreNote}`
+            : `Cancelled retest for ${acc.email}${restoreNote}`,
+          { skipRefresh: true }
+        );
+      } else if (recovered) {
+        const msg = isZh
+          ? `✓ 复测通过：${acc.email} 已恢复正常可用（已恢复唤醒勾选）${restoreNote}`
+          : `✓ Retest passed: ${acc.email} has recovered and is now active${restoreNote}`;
+        this.setBanner("success", msg, { skipRefresh: true });
+        void vscode.window.showInformationMessage(msg);
+      } else if (stillRestrictedMsg) {
+        this.setBanner(
+          "error",
+          isZh
+            ? `复测未通过：${acc.email} 仍处于受限状态（${stillRestrictedMsg}）${restoreNote}`
+            : `Retest failed: ${acc.email} is still restricted (${stillRestrictedMsg})${restoreNote}`,
+          { skipRefresh: true }
+        );
+      } else if (transientErrMsg) {
+        this.setBanner(
+          "error",
+          isZh
+            ? `复测 ${acc.email} 未完成（已保留原受限标记）：${transientErrMsg}${restoreNote}`
+            : `Retest incomplete for ${acc.email} (kept prior restriction): ${transientErrMsg}${restoreNote}`,
+          { skipRefresh: true }
+        );
+      }
+
+      this.pushQuotaRefreshUiPatch();
+      await this.refreshAllViews();
+    }
+  }
+
   private async handleHotSwitch(
     accountId?: string,
     opts?: { forceReconnectPanel?: boolean }
@@ -2390,18 +2660,21 @@ class OnlyToolsController implements vscode.Disposable {
     if (!targetId) {
       const accounts = this.accountStore.getAccounts().filter((a) => !a.isDisabled);
       const picked = await vscode.window.showQuickPick(
-        accounts.map((a) => ({
-          label: `${a.isCurrent ? "$(check) " : ""}${a.isForbidden ? "$(warning) " : ""}${a.email}`,
-          description: a.isForbidden
-            ? isZh
-              ? `${a.tier || ""} · 需验证`
-              : `${a.tier || ""} · Restricted`
-            : a.tier || "",
-          detail: a.quotaGroups
-            .map((g) => `${g.displayName}: 5h ${g.fiveHourPercent ?? "-"}% / Wk ${g.weeklyPercent ?? "-"}%`)
-            .join(" | "),
-          accountId: a.id
-        })),
+        accounts.map((a) => {
+          const restricted = isAccountRestrictedRecord(a);
+          return {
+            label: `${a.isCurrent ? "$(check) " : ""}${restricted ? "$(warning) " : ""}${a.email}`,
+            description: restricted
+              ? isZh
+                ? `${a.tier || ""} · 受限`
+                : `${a.tier || ""} · Restricted`
+              : a.tier || "",
+            detail: a.quotaGroups
+              .map((g) => `${g.displayName}: 5h ${g.fiveHourPercent ?? "-"}% / Wk ${g.weeklyPercent ?? "-"}%`)
+              .join(" | "),
+            accountId: a.id
+          };
+        }),
         { placeHolder: isZh ? "选择要切换的账号" : "Pick account to switch" }
       );
       if (!picked) return;
@@ -2520,7 +2793,11 @@ class OnlyToolsController implements vscode.Disposable {
             verificationUrl: res.verificationUrl
           };
         } else if (res.method === "in-place-sync" || res.method === "hub-restart") {
-          if (targetAccount?.isForbidden) {
+          if (
+            targetAccount &&
+            isAccountRestrictedRecord(targetAccount) &&
+            !isTosDisabledReasonText(targetAccount.forbiddenReason || targetAccount.quotaError)
+          ) {
             this.accountStore.updateQuotaSnapshot(targetId, {
               isForbidden: false,
               forbiddenReason: "",
@@ -2942,7 +3219,7 @@ class OnlyToolsController implements vscode.Disposable {
     const isZh = this.isZh();
     const targets = this.accountStore
       .getAccounts()
-      .filter((a) => !a.isCurrent && Boolean(a.quotaError || a.isForbidden));
+      .filter((a) => !a.isCurrent && Boolean(a.quotaError || isAccountRestrictedRecord(a)));
 
     if (targets.length === 0) {
       this.setBanner(
@@ -3248,6 +3525,11 @@ class OnlyToolsController implements vscode.Disposable {
         await this.handleReauthAccount(
           typeof msg.accountId === "string" ? msg.accountId : undefined
         );
+        break;
+      case "retest-restricted-account":
+        if (typeof msg.accountId === "string") {
+          void this.handleRetestRestrictedAccount(msg.accountId);
+        }
         break;
       case "cleanup-error-accounts":
         await this.handleCleanupErrorAccounts();

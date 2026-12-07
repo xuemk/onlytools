@@ -802,7 +802,7 @@ function renderSettingsDrawer(s: SidebarViewState, isZh: boolean): HTMLElement {
   drawer.appendChild(autoSection);
 
   const removableErrors = s.accounts.filter(
-    (a) => !a.isCurrent && Boolean(a.quotaError || a.isForbidden)
+    (a) => !a.isCurrent && Boolean(a.quotaError || isClientAccountRestricted(a))
   );
   if (removableErrors.length > 0) {
     drawer.appendChild(el("div", { className: "drawer-divider" }));
@@ -1238,7 +1238,7 @@ function renderAccountsTab(container: HTMLElement, s: SidebarViewState, isZh: bo
     pro: searched.filter((a) => tierMatchesFilter(resolveDisplayTier(a), "pro")).length,
     ultra: searched.filter((a) => resolveDisplayTier(a) === "ULTRA").length,
     free: searched.filter((a) => resolveDisplayTier(a) === "FREE").length,
-    error: searched.filter((a) => Boolean(a.quotaError || a.isForbidden)).length
+    error: searched.filter((a) => Boolean(a.quotaError || isClientAccountRestricted(a))).length
   };
 
   if (activeTierFilter === "error" && tierCounts.error === 0) {
@@ -1328,7 +1328,7 @@ function renderAccountsTab(container: HTMLElement, s: SidebarViewState, isZh: bo
 
   const filtered = searched.filter((a) => {
     if (activeTierFilter === "all") return true;
-    if (activeTierFilter === "error") return Boolean(a.quotaError || a.isForbidden);
+    if (activeTierFilter === "error") return Boolean(a.quotaError || isClientAccountRestricted(a));
     return tierMatchesFilter(resolveDisplayTier(a), activeTierFilter);
   });
 
@@ -1830,7 +1830,7 @@ function renderAccountCard(
     (g) => g.key !== "gemini" && g.key !== "claude" && g.key !== "argon" && !/argon/i.test(g.displayName || "")
   );
 
-  if ((geminiGrp || claudeGrp || extraGrps.length > 0) && !acc.isForbidden) {
+  if ((geminiGrp || claudeGrp || extraGrps.length > 0) && !accRestricted) {
     const qGrid = el("div", { className: "quota-grid" }, [
       renderQuotaColumn(geminiGrp, "gemini", isZh ? "G 暂无" : "G N/A", isZh),
       renderQuotaColumn(claudeGrp, "claude", isZh ? "C 不可用" : "C N/A", isZh)
@@ -1849,8 +1849,11 @@ function renderAccountCard(
 
   card.appendChild(actions);
 
-  if (acc.quotaError || acc.isForbidden) {
-    const errMsg = acc.forbiddenReason || acc.quotaError || "";
+  if (acc.quotaError || accRestricted) {
+    const errMsg =
+      acc.forbiddenReason ||
+      acc.quotaError ||
+      (isZh ? "账号受限（已自动跳过）" : "Account restricted (auto-skipped)");
     const errRow = el("div", { className: "acc-error-row" }, [
       el("span", {
         className: "acc-error-text",
@@ -1858,14 +1861,32 @@ function renderAccountCard(
         title: errMsg
       })
     ]);
+    if (accRestricted && !acc.isDisabled) {
+      const retestBtn = el("button", {
+        className: "btn-reauth",
+        text: isZh ? "复测" : "Retest",
+        title: isZh
+          ? "通过原生客户端切换并发送一句短对话验证该受限号是否已恢复（自动清理临时会话并切回原账号）"
+          : "Verify recovery via one native client test turn (auto-cleans temp chat and restores active account)"
+      });
+      retestBtn.type = "button";
+      retestBtn.disabled = anySwitching;
+      retestBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        vscodeApi.postMessage({ type: "retest-restricted-account", accountId: acc.id });
+      });
+      errRow.appendChild(retestBtn);
+    }
     const reauthBtn = el("button", {
       className: "btn-reauth",
       text: isZh ? "重登" : "Re-Auth",
       title: isZh ? "通过 Google OAuth 重新授权登录" : "Re-authorize via Google OAuth"
     });
-    reauthBtn.addEventListener("click", () =>
-      vscodeApi.postMessage({ type: "reauth-account", accountId: acc.id })
-    );
+    reauthBtn.type = "button";
+    reauthBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      vscodeApi.postMessage({ type: "reauth-account", accountId: acc.id });
+    });
     errRow.appendChild(reauthBtn);
     card.appendChild(errRow);
   }
@@ -4375,7 +4396,7 @@ window.addEventListener("message", (event) => {
           activeTierFilter === "all" ||
           tierMatchesFilter(curTier, activeTierFilter) ||
           (activeTierFilter === "error" &&
-            Boolean(currentAcc.quotaError || currentAcc.isForbidden));
+            Boolean(currentAcc.quotaError || isClientAccountRestricted(currentAcc)));
         if (!keepFilter) {
           activeTierFilter = "all";
         }

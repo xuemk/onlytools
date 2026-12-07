@@ -323,6 +323,12 @@ export class AccountStore {
       ...(snapshot.isForbidden !== undefined ? { isForbidden: snapshot.isForbidden } : {}),
       ...(snapshot.forbiddenReason !== undefined ? { forbiddenReason: snapshot.forbiddenReason } : {})
     };
+    if (
+      (snapshot.isForbidden === false && snapshot.forbiddenReason === undefined) ||
+      (snapshot.forbiddenReason !== undefined && snapshot.forbiddenReason.trim() === "")
+    ) {
+      delete nextDetail.forbiddenReason;
+    }
     this.writeDetail(accountId, nextDetail);
 
     this.index.accounts = this.index.accounts.map((a) =>

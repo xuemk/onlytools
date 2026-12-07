@@ -1416,6 +1416,11 @@ button.action-status-pill.warn:hover {
   background: var(--ui-hover);
 }
 
+.btn-reauth:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .quick-tools-grid {
   display: flex;
   flex-wrap: wrap;

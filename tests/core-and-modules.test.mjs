@@ -2295,7 +2295,7 @@ test("18. Strict IDE-only Dashboard isolation, progressive async streaming, cach
   const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
   assert.equal(pkg.name, "onlytools");
   assert.equal(pkg.publisher, "onlytools");
-  assert.equal(pkg.version, "1.0.0");
+  assert.equal(pkg.version, "1.0.1");
   assert.equal(
     pkg.contributes.configuration.properties["onlytools.dashboardIncludeHubData"].default,
     false
@@ -2409,7 +2409,7 @@ test("19. One-shot startup auto-import switch behavior & config schema", async (
 
 test("20. Default Simplified Chinese, default-ON isolation bootstrap & explicit disable persistence", async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
-  assert.equal(pkg.version, "1.0.0");
+  assert.equal(pkg.version, "1.0.1");
   assert.equal(pkg.contributes.configuration.properties["onlytools.language"].default, "zh-CN");
   assert.deepEqual(pkg.contributes.configuration.properties["onlytools.language"].enum, ["zh-CN", "en", "auto"]);
 
@@ -3612,6 +3612,69 @@ test("29. Low-risk pacing: warmup cancellable cooldown, conservative refresh pac
   assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(sidebarSrc), false);
   assert.ok(sidebarSrc.includes("warmupCooldownSeconds"));
   assert.ok(sidebarSrc.includes("isClientAccountRestricted"));
+});
+
+test("30. Restricted account UI consistency, AccountStore forbiddenReason cleanup & native retest wiring", async () => {
+  // 30A: AccountStore.updateQuotaSnapshot clears stale forbiddenReason when isForbidden becomes false or reason is empty
+  const home = fs.mkdtempSync(path.join(testTmpRoot, "retest-clean-"));
+  const paths = mod.resolveOnlyToolsPaths(home);
+  const store = new mod.AccountStore(paths);
+  const { account } = await store.upsertAccount({
+    email: "retest-target@example.com",
+    source: "oauth"
+  });
+
+  store.updateQuotaSnapshot(account.id, {
+    isForbidden: true,
+    forbiddenReason: "账号已被停用（违反服务条款 403 ToS）",
+    quotaError: "账号已被停用（违反服务条款 403 ToS）"
+  });
+  let loaded = store.getAccountById(account.id);
+  assert.equal(loaded?.isForbidden, true);
+  assert.equal(loaded?.forbiddenReason, "账号已被停用（违反服务条款 403 ToS）");
+  assert.equal(mod.isAccountRestrictedRecord(loaded), true);
+
+  // Clearing with isForbidden: false and forbiddenReason: undefined must remove stale forbiddenReason
+  store.updateQuotaSnapshot(account.id, {
+    isForbidden: false,
+    forbiddenReason: undefined,
+    quotaError: undefined
+  });
+  loaded = store.getAccountById(account.id);
+  assert.equal(loaded?.isForbidden, false);
+  assert.equal(loaded?.forbiddenReason, undefined);
+  assert.equal(loaded?.quotaError, undefined);
+  assert.equal(mod.isAccountRestrictedRecord(loaded), false);
+
+  // Also test clearing via empty string forbiddenReason
+  store.updateQuotaSnapshot(account.id, {
+    isForbidden: true,
+    forbiddenReason: "需完成 Google 账号安全验证 (VALIDATION_REQUIRED)"
+  });
+  store.updateQuotaSnapshot(account.id, {
+    isForbidden: false,
+    forbiddenReason: "",
+    quotaError: undefined
+  });
+  loaded = store.getAccountById(account.id);
+  assert.equal(loaded?.forbiddenReason, undefined);
+  assert.equal(mod.isAccountRestrictedRecord(loaded), false);
+
+  // 30B: Controller native retest, ToS preservation & error cleanup wiring
+  const extSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/extension.ts"), "utf8");
+  assert.ok(extSrc.includes("handleRetestRestrictedAccount"));
+  assert.ok(extSrc.includes("retest-restricted-account"));
+  assert.ok(extSrc.includes("forceSendWhenTicking: true"));
+  assert.ok(extSrc.includes("!isTosDisabledReasonText"));
+  assert.ok(extSrc.includes("isAccountRestrictedRecord(a)"));
+
+  // 30C: Sidebar UI consistency & Retest button wiring without unsafe DOM HTML APIs
+  const sidebarSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/webview/sidebarApp.ts"), "utf8");
+  assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(sidebarSrc), false);
+  assert.ok(sidebarSrc.includes("if (acc.quotaError || accRestricted)"));
+  assert.ok(sidebarSrc.includes("!accRestricted"));
+  assert.ok(sidebarSrc.includes("retest-restricted-account"));
+  assert.ok(sidebarSrc.includes('"复测"'));
 });
 
 test.after(() => {
