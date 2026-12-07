@@ -6,7 +6,7 @@ import { UssBridge } from "../../core/ussBridge";
 import { AutoSwitchQuotaGroup, OAuthTokenPayload, StoredAccountRecord } from "../../types";
 import { AccountStore } from "./accountStore";
 import { refreshGoogleAccessToken } from "./oauthClient";
-import { fetchAccountQuotaRemote } from "./quotaClient";
+import { fetchAccountQuotaRemote, isAccountRestrictedRecord } from "./quotaClient";
 
 export interface HotSwitchDependencies {
   accountStore: AccountStore;
@@ -481,7 +481,7 @@ export class HotSwitchService {
     }
 
     const tokens = await this.deps.accountStore.getTokensForAccount(current.id);
-    if (tokens.accessToken) {
+    if (tokens.accessToken && !isAccountRestrictedRecord(current)) {
       try {
         const fresh = await fetchAccountQuotaRemote(tokens.accessToken, current.projectId);
         this.deps.accountStore.updateQuotaSnapshot(current.id, fresh);
@@ -496,7 +496,13 @@ export class HotSwitchService {
     }
 
     const candidates = accounts
-      .filter((a) => !a.isCurrent && !a.isDisabled && !a.isForbidden && Boolean(a.refreshToken))
+      .filter(
+        (a) =>
+          !a.isCurrent &&
+          !a.isDisabled &&
+          !isAccountRestrictedRecord(a) &&
+          Boolean(a.refreshToken)
+      )
       .map((a) => ({
         account: a,
         score: getMonitoredGroupPercent(a, options.group) ?? -1

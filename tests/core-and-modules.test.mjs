@@ -3447,6 +3447,173 @@ test("28. AccountStore downward & upward moveAccountInOrder with interleaved dis
   assert.ok(sidebarSrc.includes("dataset.accId"));
 });
 
+test("29. Low-risk pacing: warmup cancellable cooldown, conservative refresh pacing & restricted account auto-skip", async () => {
+  const nowMs = Date.parse("2026-12-07T02:00:00Z");
+
+  // 29A: Restriction recognition ignores transient network errors and catches ToS / VALIDATION_REQUIRED / 403
+  assert.equal(mod.isAccountRestrictedRecord({ isForbidden: true }), true);
+  assert.equal(
+    mod.isAccountRestrictedRecord({ quotaError: "VALIDATION_REQUIRED: Verify your account" }),
+    true
+  );
+  assert.equal(
+    mod.isAccountRestrictedRecord({
+      forbiddenReason: "账号已被停用（违反服务条款 403 ToS）"
+    }),
+    true
+  );
+  assert.equal(mod.isAccountRestrictedRecord({ quotaError: "403 Forbidden" }), true);
+  assert.equal(
+    mod.isAccountRestrictedRecord({ quotaError: "cloudcode_request_timeout" }),
+    false
+  );
+  assert.equal(mod.isAccountRestrictedRecord({ quotaError: "ECONNRESET" }), false);
+  assert.equal(mod.isAccountRestrictedRecord({ quotaError: "HTTP 502" }), false);
+
+  assert.equal(
+    mod.isTosDisabledReasonText("账号已被停用（违反服务条款 403 ToS）"),
+    true
+  );
+  assert.equal(
+    mod.isTosDisabledReasonText("Your service has been disabled for violation of Terms of Service"),
+    true
+  );
+  assert.equal(
+    mod.isTosDisabledReasonText("需完成 Google 账号安全验证 (VALIDATION_REQUIRED)"),
+    false
+  );
+
+  // 29B: filterAccountsForBatchRefresh cleanly splits active vs restricted vs disabled accounts
+  const split = mod.filterAccountsForBatchRefresh([
+    { id: "ok1", isDisabled: false, isForbidden: false },
+    { id: "dis1", isDisabled: true, isForbidden: false },
+    { id: "tos1", isDisabled: false, isForbidden: true, forbiddenReason: "403 ToS" },
+    {
+      id: "val1",
+      isDisabled: false,
+      isForbidden: false,
+      quotaError: "VALIDATION_REQUIRED: Verify your account"
+    },
+    { id: "net1", isDisabled: false, isForbidden: false, quotaError: "cloudcode_request_timeout" }
+  ]);
+  assert.deepEqual(
+    split.eligible.map((a) => a.id),
+    ["ok1", "net1"]
+  );
+  assert.deepEqual(
+    split.skippedRestricted.map((a) => a.id),
+    ["tos1", "val1"]
+  );
+  assert.deepEqual(
+    split.skippedDisabled.map((a) => a.id),
+    ["dis1"]
+  );
+
+  // 29C: hasStaleOrExpiredAccountQuota skips restricted accounts so focus/boot checks never spin on them
+  assert.equal(
+    mod.hasStaleOrExpiredAccountQuota(
+      [
+        { isDisabled: false, isForbidden: true, quotaUpdatedAt: 0 },
+        {
+          isDisabled: false,
+          quotaError: "VALIDATION_REQUIRED: Verify your account",
+          quotaUpdatedAt: nowMs - 60 * 60_000
+        }
+      ],
+      nowMs,
+      15 * 60_000
+    ),
+    false
+  );
+  assert.equal(
+    mod.hasStaleOrExpiredAccountQuota(
+      [
+        { isDisabled: false, isForbidden: true, quotaUpdatedAt: 0 },
+        { isDisabled: false, isForbidden: false, quotaUpdatedAt: nowMs - 20 * 60_000 }
+      ],
+      nowMs,
+      15 * 60_000
+    ),
+    true
+  );
+
+  // 29D: resolveQuotaRefreshPacing enforces conservative background vs manual pacing
+  assert.deepEqual(mod.resolveQuotaRefreshPacing("background"), {
+    concurrency: 1,
+    delayBetweenAccountsMs: 400
+  });
+  assert.deepEqual(mod.resolveQuotaRefreshPacing("manual"), {
+    concurrency: 2,
+    delayBetweenAccountsMs: 200
+  });
+  assert.deepEqual(mod.resolveQuotaRefreshPacing("post-import"), {
+    concurrency: 2,
+    delayBetweenAccountsMs: 200
+  });
+
+  // 29E: normalizeWarmupCooldownSeconds & waitCancellableWarmupCooldown
+  assert.equal(mod.normalizeWarmupCooldownSeconds(undefined, 5), 5);
+  assert.equal(mod.normalizeWarmupCooldownSeconds(-3, 5), 0);
+  assert.equal(mod.normalizeWarmupCooldownSeconds(999, 5), 120);
+  assert.equal(mod.normalizeWarmupCooldownSeconds(12.6, 5), 13);
+
+  const zeroWait = await mod.waitCancellableWarmupCooldown({
+    cooldownSeconds: 0,
+    shouldCancel: () => false
+  });
+  assert.deepEqual(zeroWait, { waitedMs: 0, cancelled: false });
+
+  const ticks = [];
+  let simulatedSteps = 0;
+  const fullWait = await mod.waitCancellableWarmupCooldown({
+    cooldownSeconds: 2,
+    stepMs: 250,
+    shouldCancel: () => false,
+    onTick: (sec) => ticks.push(sec),
+    sleep: async () => {
+      simulatedSteps++;
+    }
+  });
+  assert.deepEqual(fullWait, { waitedMs: 2000, cancelled: false });
+  assert.equal(simulatedSteps, 8);
+  assert.deepEqual(ticks, [2, 1]);
+
+  let cancelAtStep = 0;
+  const cancelledWait = await mod.waitCancellableWarmupCooldown({
+    cooldownSeconds: 5,
+    stepMs: 250,
+    shouldCancel: () => cancelAtStep >= 3,
+    sleep: async () => {
+      cancelAtStep++;
+    }
+  });
+  assert.equal(cancelledWait.cancelled, true);
+  assert.equal(cancelledWait.waitedMs, 750);
+
+  // 29F: Schema, controller wiring & Trusted Types DOM assertions
+  const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
+  assert.equal(
+    pkg.contributes.configuration.properties["onlytools.backgroundRefreshIntervalMinutes"].default,
+    15
+  );
+  assert.equal(
+    pkg.contributes.configuration.properties["onlytools.warmupCooldownSeconds"].default,
+    5
+  );
+
+  const extSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/extension.ts"), "utf8");
+  assert.ok(extSrc.includes("filterAccountsForBatchRefresh"));
+  assert.ok(extSrc.includes("resolveQuotaRefreshPacing"));
+  assert.ok(extSrc.includes("waitCancellableWarmupCooldown"));
+  assert.ok(extSrc.includes("isTosDisabledReasonText"));
+  assert.ok(extSrc.includes("120_000"));
+
+  const sidebarSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src/webview/sidebarApp.ts"), "utf8");
+  assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(sidebarSrc), false);
+  assert.ok(sidebarSrc.includes("warmupCooldownSeconds"));
+  assert.ok(sidebarSrc.includes("isClientAccountRestricted"));
+});
+
 test.after(() => {
   fs.rmSync(testTmpRoot, { recursive: true, force: true });
 });

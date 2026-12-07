@@ -385,8 +385,19 @@ function isClientTimerStarted(
   return resetMs - baselineMs <= FIVE_HOUR_LOCKED_MAX_REMAINING_MS;
 }
 
+const CLIENT_RESTRICTED_TEXT_RE =
+  /validation_required|verify your account|not eligible for antigravity|violation of terms of service|service has been disabled|submit an appeal|tos_violation|403\s*forbidden|403\s*tos|permission_denied|permissiondenied|http\s*403|账号已被停用|安全验证|账号无权限|账号受限|违反服务条款/i;
+
+function isClientAccountRestricted(acc: StoredAccountRecord): boolean {
+  return (
+    Boolean(acc.isForbidden) ||
+    CLIENT_RESTRICTED_TEXT_RE.test(acc.forbiddenReason || "") ||
+    CLIENT_RESTRICTED_TEXT_RE.test(acc.quotaError || "")
+  );
+}
+
 function clientAccountNeedsWarmup(acc: StoredAccountRecord): boolean {
-  if (acc.isDisabled || acc.isForbidden) return false;
+  if (acc.isDisabled || isClientAccountRestricted(acc)) return false;
   const nowMs = Date.now();
   const tier = resolveDisplayTier(acc);
   const gGrp = acc.quotaGroups.find((g) => g.key === "gemini");
@@ -630,7 +641,11 @@ function renderSettingsDrawer(s: SidebarViewState, isZh: boolean): HTMLElement {
   }
 
   const refreshEnabled = s.backgroundRefreshEnabled ?? true;
-  const refreshIntervalMin = Math.max(1, Math.round(s.backgroundRefreshIntervalMinutes ?? 5));
+  const refreshIntervalMin = Math.max(1, Math.round(s.backgroundRefreshIntervalMinutes ?? 15));
+  const warmupCooldownSec = Math.max(0, Math.min(120, Math.round(s.warmupCooldownSeconds ?? 5)));
+  const restrictedCount = s.accounts.filter(
+    (a) => !a.isDisabled && isClientAccountRestricted(a)
+  ).length;
 
   const bgSection = el("div", { className: "drawer-section" });
   const bgHead = el("div", { className: "field-row" });
@@ -659,7 +674,7 @@ function renderSettingsDrawer(s: SidebarViewState, isZh: boolean): HTMLElement {
     })
   );
   const intSelect = el("select", { className: "ui-select" });
-  const presetMinutes = Array.from(new Set([1, 3, 5, 10, 15, 30, refreshIntervalMin])).sort(
+  const presetMinutes = Array.from(new Set([5, 10, 15, 30, 60, refreshIntervalMin])).sort(
     (a, b) => a - b
   );
   for (const mins of presetMinutes) {
@@ -680,6 +695,44 @@ function renderSettingsDrawer(s: SidebarViewState, isZh: boolean): HTMLElement {
   });
   bgRow.appendChild(intSelect);
   bgSection.appendChild(bgRow);
+
+  const coolRow = el("div", { className: "field-row" });
+  coolRow.appendChild(
+    el("span", {
+      className: "muted",
+      text: isZh ? "批量唤醒账号间冷却" : "Warmup account cooldown"
+    })
+  );
+  const coolSelect = el("select", { className: "ui-select" });
+  const presetCooldowns = Array.from(new Set([0, 3, 5, 10, 15, 30, warmupCooldownSec])).sort(
+    (a, b) => a - b
+  );
+  for (const sec of presetCooldowns) {
+    const opt = el("option", {
+      text: sec === 0 ? (isZh ? "关闭 (0秒)" : "Off (0s)") : isZh ? `${sec} 秒` : `${sec}s`
+    });
+    opt.value = String(sec);
+    if (sec === warmupCooldownSec) opt.selected = true;
+    coolSelect.appendChild(opt);
+  }
+  coolSelect.addEventListener("change", () => {
+    vscodeApi.postMessage({
+      type: "update-refresh-settings",
+      warmupCooldownSeconds: Number(coolSelect.value)
+    });
+  });
+  coolRow.appendChild(coolSelect);
+  bgSection.appendChild(coolRow);
+
+  bgSection.appendChild(
+    el("div", {
+      className: "muted",
+      text: isZh
+        ? `低并发平滑刷新 · 自动跳过受限账号${restrictedCount > 0 ? `（当前跳过 ${restrictedCount} 个）` : ""}`
+        : `Low-concurrency refresh · Auto-skips restricted accounts${restrictedCount > 0 ? ` (${restrictedCount} skipped)` : ""}`
+    })
+  );
+
   drawer.appendChild(bgSection);
   drawer.appendChild(el("div", { className: "drawer-divider" }));
 
@@ -964,9 +1017,9 @@ function renderAccountsTab(container: HTMLElement, s: SidebarViewState, isZh: bo
     container.appendChild(strip);
   }
 
-  // Prune stale selections against enabled non-forbidden accounts
+  // Prune stale selections against enabled non-restricted accounts
   const validWarmupIds = new Set(
-    s.accounts.filter((a) => !a.isDisabled && !a.isForbidden).map((a) => a.id)
+    s.accounts.filter((a) => !a.isDisabled && !isClientAccountRestricted(a)).map((a) => a.id)
   );
   for (const id of Array.from(selectedWarmupIds)) {
     if (!validWarmupIds.has(id)) {
@@ -1582,7 +1635,7 @@ function renderAccountCard(
     }
   }
   leftWrap.appendChild(identity);
-  if (!acc.isDisabled && !acc.isForbidden) {
+  if (!acc.isDisabled && !isClientAccountRestricted(acc)) {
     const chk = document.createElement("input");
     chk.type = "checkbox";
     chk.className = "acc-select-chk";
@@ -1675,11 +1728,16 @@ function renderAccountCard(
 
   const isAccRefreshing = refreshingIds.has(acc.id);
   const relUpdated = formatRelativeUpdated(acc.quotaUpdatedAt, isZh);
+  const accRestricted = isClientAccountRestricted(acc);
   const refBtn = el("button", {
     className: isAccRefreshing ? "icon-btn refresh-acc-btn is-spinning" : "icon-btn refresh-acc-btn",
-    title: isZh
-      ? `刷新额度与等级（上次：${relUpdated}）`
-      : `Refresh quota & tier (last: ${relUpdated})`
+    title: accRestricted
+      ? isZh
+        ? `该账号已受限（批量/后台刷新会自动跳过）；点击仅手动复检此账号（上次：${relUpdated}）`
+        : `Restricted account (auto-skipped in batch/background refresh); click to manually recheck this account (last: ${relUpdated})`
+      : isZh
+        ? `刷新额度与等级（上次：${relUpdated}）`
+        : `Refresh quota & tier (last: ${relUpdated})`
   });
   refBtn.type = "button";
   refBtn.disabled = isAccRefreshing;

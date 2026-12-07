@@ -25,9 +25,13 @@ import {
   enrichQuotaGroupsWithModels,
   fetchAccountQuotaRemote,
   fetchActiveRuntimeQuotaFromLs,
+  filterAccountsForBatchRefresh,
   hasStaleOrExpiredAccountQuota,
+  isAccountRestrictedRecord,
+  isTosDisabledReasonText,
   mergeQuotaGroups,
-  mergeRuntimeModels
+  mergeRuntimeModels,
+  resolveQuotaRefreshPacing
 } from "./modules/accounts/quotaClient";
 import {
   buildComposerOverlayPayload,
@@ -45,8 +49,10 @@ import {
   getAccountWarmupStatus,
   isAccountRestrictionErrorMessage,
   isSessionInWorkspaces,
+  normalizeWarmupCooldownSeconds,
   SessionScope,
-  SessionService
+  SessionService,
+  waitCancellableWarmupCooldown
 } from "./modules/sessions/sessionService";
 import { StatusBarController } from "./modules/telemetry/statusBarController";
 import { WorkbenchPatchService } from "./modules/workbenchPatch/patchService";
@@ -391,7 +397,9 @@ class OnlyToolsController implements vscode.Disposable {
     this.composerBridge.start();
 
     const initAccounts = this.accountStore.getAccounts();
-    const enabledInitAccounts = initAccounts.filter((a) => !a.isDisabled);
+    const enabledInitAccounts = initAccounts.filter(
+      (a) => !a.isDisabled && !isAccountRestrictedRecord(a)
+    );
     const hasStaleOnBoot = hasStaleOrExpiredAccountQuota(
       initAccounts,
       Date.now(),
@@ -440,7 +448,8 @@ class OnlyToolsController implements vscode.Disposable {
     const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
     return {
       backgroundRefreshEnabled: cfg.get<boolean>("backgroundRefreshEnabled", true),
-      backgroundRefreshIntervalMinutes: Math.max(1, cfg.get<number>("backgroundRefreshIntervalMinutes", 5)),
+      backgroundRefreshIntervalMinutes: Math.max(1, cfg.get<number>("backgroundRefreshIntervalMinutes", 15)),
+      warmupCooldownSeconds: normalizeWarmupCooldownSeconds(cfg.get<number>("warmupCooldownSeconds", 5), 5),
       autoSwitchEnabled: cfg.get<boolean>("autoSwitchEnabled", false),
       autoSwitchThresholdPercent: cfg.get<number>("autoSwitchThresholdPercent", 5),
       autoSwitchQuotaGroup: cfg.get<AutoSwitchQuotaGroup>("autoSwitchQuotaGroup", "any"),
@@ -781,6 +790,7 @@ class OnlyToolsController implements vscode.Disposable {
       refreshingAccountIds: Array.from(this.refreshingAccountIds),
       backgroundRefreshEnabled: cfg.backgroundRefreshEnabled,
       backgroundRefreshIntervalMinutes: cfg.backgroundRefreshIntervalMinutes,
+      warmupCooldownSeconds: cfg.warmupCooldownSeconds,
       warmupProgress: this.warmupProgress,
       autoSwitchEnabled: cfg.autoSwitchEnabled,
       autoSwitchThresholdPercent: cfg.autoSwitchThresholdPercent,
@@ -1021,10 +1031,27 @@ class OnlyToolsController implements vscode.Disposable {
       await this.accountStore.updateAccountTokens(accountId, refreshed);
     }
 
+    const preservePriorTosRestriction = Boolean(
+      acc.isForbidden && isTosDisabledReasonText(acc.forbiddenReason || acc.quotaError)
+    );
     const remote = await fetchAccountQuotaRemote(accessToken, acc.projectId);
+    const remoteRestrictedReason = remote.isForbidden
+      ? remote.forbiddenReason || remote.ineligibleReason || "403 Forbidden"
+      : remote.ineligibleReason;
+    const keepPreviousTos = preservePriorTosRestriction && !remoteRestrictedReason;
+    const resolvedForbidden = Boolean(
+      remote.isForbidden || remote.ineligibleReason || keepPreviousTos
+    );
+    const resolvedForbiddenReason = keepPreviousTos
+      ? acc.forbiddenReason || acc.quotaError || "账号已被停用（违反服务条款 403 ToS）"
+      : resolvedForbidden
+        ? remoteRestrictedReason
+        : "";
     this.accountStore.updateQuotaSnapshot(accountId, {
       ...remote,
-      quotaError: remote.isForbidden ? remote.forbiddenReason : remote.ineligibleReason
+      isForbidden: resolvedForbidden,
+      forbiddenReason: resolvedForbiddenReason,
+      quotaError: resolvedForbidden ? resolvedForbiddenReason : undefined
     });
 
     if (acc.isCurrent) {
@@ -1062,7 +1089,19 @@ class OnlyToolsController implements vscode.Disposable {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.accountStore.updateQuotaSnapshot(accountId, { quotaError: msg });
+      const restrictedInfo = isAccountRestrictionErrorMessage(msg);
+      if (restrictedInfo.restricted) {
+        const friendly = isZh
+          ? restrictedInfo.zhLabel || msg
+          : restrictedInfo.enLabel || msg;
+        this.accountStore.updateQuotaSnapshot(accountId, {
+          isForbidden: true,
+          forbiddenReason: friendly,
+          quotaError: friendly
+        });
+      } else {
+        this.accountStore.updateQuotaSnapshot(accountId, { quotaError: msg });
+      }
       this.setBanner(
         "error",
         isZh ? `刷新 ${acc.email} 失败：${msg}` : `Failed to refresh ${acc.email}: ${msg}`,
@@ -1088,10 +1127,12 @@ class OnlyToolsController implements vscode.Disposable {
       return;
     }
     const now = Date.now();
-    if (now - this.lastPostTurnQuotaRefreshAt < 30_000) {
+    if (now - this.lastPostTurnQuotaRefreshAt < 120_000) {
       return;
     }
-    const current = this.accountStore.getAccounts().find((a) => a.isCurrent && !a.isDisabled);
+    const current = this.accountStore
+      .getAccounts()
+      .find((a) => a.isCurrent && !a.isDisabled && !isAccountRestrictedRecord(a));
     if (!current || this.refreshingAccountIds.has(current.id)) {
       return;
     }
@@ -1128,20 +1169,28 @@ class OnlyToolsController implements vscode.Disposable {
       return this.refreshAllPromise;
     }
 
-    const accounts = this.accountStore.getAccounts().filter((a) => !a.isDisabled);
+    const { eligible: accounts, skippedRestricted } = filterAccountsForBatchRefresh(
+      this.accountStore.getAccounts()
+    );
     if (accounts.length === 0) {
       this.lastQuotaRefreshAt = Date.now();
       if (trigger === "manual") {
         this.setBanner(
           "info",
-          isZh ? "暂无可刷新的启用账号。" : "No enabled accounts to refresh."
+          skippedRestricted.length > 0
+            ? isZh
+              ? `已自动跳过 ${skippedRestricted.length} 个受限账号，暂无其他可刷新账号（如需复检请点对应账号「重登」或单账号刷新）。`
+              : `Auto-skipped ${skippedRestricted.length} restricted account(s); no other active accounts to refresh.`
+            : isZh
+              ? "暂无可刷新的启用账号。"
+              : "No enabled accounts to refresh."
         );
       }
       return;
     }
 
+    const { concurrency, delayBetweenAccountsMs } = resolveQuotaRefreshPacing(trigger);
     const run = (async () => {
-      const concurrency = 3;
       let idx = 0;
       let completed = 0;
       let succeeded = 0;
@@ -1160,21 +1209,37 @@ class OnlyToolsController implements vscode.Disposable {
           try {
             await this.refreshSingleAccountQuota(cur.id);
             const after = this.accountStore.getAccountById(cur.id);
-            if (after?.quotaError && !after?.isForbidden) {
+            if (after?.quotaError || after?.isForbidden) {
               failed++;
             } else {
               succeeded++;
             }
           } catch (err) {
             failed++;
-            this.accountStore.updateQuotaSnapshot(cur.id, {
-              quotaError: err instanceof Error ? err.message : String(err)
-            });
+            const msg = err instanceof Error ? err.message : String(err);
+            const restrictedInfo = isAccountRestrictionErrorMessage(msg);
+            if (restrictedInfo.restricted) {
+              const friendly = isZh
+                ? restrictedInfo.zhLabel || msg
+                : restrictedInfo.enLabel || msg;
+              this.accountStore.updateQuotaSnapshot(cur.id, {
+                isForbidden: true,
+                forbiddenReason: friendly,
+                quotaError: friendly
+              });
+            } else {
+              this.accountStore.updateQuotaSnapshot(cur.id, {
+                quotaError: msg
+              });
+            }
           } finally {
             this.refreshingAccountIds.delete(cur.id);
             completed++;
             this.quotaRefreshProgress = { completed, total: accounts.length };
             this.pushQuotaRefreshUiPatch();
+          }
+          if (delayBetweenAccountsMs > 0 && idx < accounts.length) {
+            await new Promise((r) => setTimeout(r, delayBetweenAccountsMs));
           }
         }
       };
@@ -1190,20 +1255,26 @@ class OnlyToolsController implements vscode.Disposable {
       }
 
       if (trigger === "manual") {
+        const skipSuffix =
+          skippedRestricted.length > 0
+            ? isZh
+              ? `（已自动跳过 ${skippedRestricted.length} 个受限账号）`
+              : ` (skipped ${skippedRestricted.length} restricted)`
+            : "";
         if (failed === 0) {
           this.setBanner(
             "success",
             isZh
-              ? `✓ 已刷新 ${succeeded}/${accounts.length} 个账号最新额度`
-              : `✓ Refreshed ${succeeded}/${accounts.length} account quotas`,
+              ? `✓ 已刷新 ${succeeded}/${accounts.length} 个可用账号最新额度${skipSuffix}`
+              : `✓ Refreshed ${succeeded}/${accounts.length} active account quotas${skipSuffix}`,
             { skipRefresh: true }
           );
         } else {
           this.setBanner(
             "info",
             isZh
-              ? `已刷新 ${accounts.length} 个账号（成功 ${succeeded}，异常 ${failed}）`
-              : `Refreshed ${accounts.length} accounts (${succeeded} ok, ${failed} error)`,
+              ? `已刷新 ${accounts.length} 个账号（成功 ${succeeded}，异常 ${failed}）${skipSuffix}`
+              : `Refreshed ${accounts.length} accounts (${succeeded} ok, ${failed} error)${skipSuffix}`,
             { skipRefresh: true }
           );
         }
@@ -1959,7 +2030,7 @@ class OnlyToolsController implements vscode.Disposable {
 
     const candidates = this.accountStore
       .getAccounts()
-      .filter((a) => !a.isDisabled && !a.isForbidden);
+      .filter((a) => !a.isDisabled && !isAccountRestrictedRecord(a));
     if (candidates.length === 0) {
       this.setBanner(
         "info",
@@ -1968,6 +2039,7 @@ class OnlyToolsController implements vscode.Disposable {
       return;
     }
 
+    const cooldownSec = this.getConfigValues().warmupCooldownSeconds;
     const nowMs = Date.now();
     const picked = await vscode.window.showQuickPick(
       candidates.map((acc) => {
@@ -2007,8 +2079,8 @@ class OnlyToolsController implements vscode.Disposable {
           ? "批量唤醒配额计时（G + C · 反重力客户端原生通道）"
           : "Batch Quota Timer Warmup (G + C · Native Client)",
         placeHolder: isZh
-          ? "已默认勾选满额未计时的账号；将逐个原位切号发一句短对话并自动清理临时会话，最后切回原账号"
-          : "Pre-selected idle 100% accounts; warms up natively via IDE client and restores active account"
+          ? `已默认勾选满额未计时的账号；将逐个原位切号发一句短对话并自动清理临时会话，最后切回原账号${cooldownSec > 0 ? `（账号间冷却 ${cooldownSec}s）` : ""}`
+          : `Pre-selected idle 100% accounts; warms up via native IDE client and restores active account${cooldownSec > 0 ? ` (${cooldownSec}s cooldown between accounts)` : ""}`
       }
     );
 
@@ -2040,7 +2112,7 @@ class OnlyToolsController implements vscode.Disposable {
     const idSet = new Set(accountIds);
     const targets = this.accountStore
       .getAccounts()
-      .filter((a) => idSet.has(a.id) && !a.isDisabled && !a.isForbidden);
+      .filter((a) => idSet.has(a.id) && !a.isDisabled && !isAccountRestrictedRecord(a));
     if (targets.length === 0) {
       this.setBanner(
         "info",
@@ -2109,6 +2181,9 @@ class OnlyToolsController implements vscode.Disposable {
       this.pushQuotaRefreshUiPatch();
     };
 
+    const cooldownSec = this.getConfigValues().warmupCooldownSeconds;
+    let didTouchAnyAccount = false;
+
     try {
       for (let i = 0; i < targets.length; i++) {
         if (this.warmupCancelRequested) break;
@@ -2131,7 +2206,27 @@ class OnlyToolsController implements vscode.Disposable {
           continue;
         }
 
+        if (didTouchAnyAccount && cooldownSec > 0) {
+          const coolRes = await waitCancellableWarmupCooldown({
+            cooldownSeconds: cooldownSec,
+            shouldCancel: () => this.warmupCancelRequested,
+            onTick: (remSec) => {
+              updateProgress({
+                currentAccountId: acc.id,
+                currentEmail: acc.email,
+                stepLabel: isZh
+                  ? `冷却中 ${remSec}s 后切换 (${i + 1}/${targets.length}) ${acc.email}…`
+                  : `Cooling down ${remSec}s before (${i + 1}/${targets.length}) ${acc.email}...`
+              });
+            }
+          });
+          if (coolRes.cancelled || this.warmupCancelRequested) {
+            break;
+          }
+        }
+
         try {
+          didTouchAnyAccount = true;
           this.switchingAccountId = acc.id;
           updateProgress({
             currentAccountId: acc.id,
@@ -2205,15 +2300,23 @@ class OnlyToolsController implements vscode.Disposable {
 
         completed++;
         updateProgress({});
-
-        if (!this.warmupCancelRequested && i < targets.length - 1) {
-          await new Promise((r) => setTimeout(r, 1_200));
-        }
       }
     } finally {
       this.switchingAccountId = null;
       const wasCancelled = this.warmupCancelRequested;
       let restoredOk = true;
+      if (
+        !wasCancelled &&
+        didTouchAnyAccount &&
+        cooldownSec > 0 &&
+        originAccountId &&
+        this.accountStore.getCurrentAccountId() !== originAccountId
+      ) {
+        await waitCancellableWarmupCooldown({
+          cooldownSeconds: Math.min(cooldownSec, 1.5),
+          shouldCancel: () => false
+        });
+      }
       if (originAccountId && this.accountStore.getCurrentAccountId() !== originAccountId) {
         updateProgress({
           stepLabel: isZh ? "正在切回原使用账号…" : "Restoring original account..."
@@ -3053,6 +3156,14 @@ class OnlyToolsController implements vscode.Disposable {
           await cfg.update(
             "backgroundRefreshIntervalMinutes",
             clamped,
+            vscode.ConfigurationTarget.Global
+          );
+        }
+        if (typeof msg.warmupCooldownSeconds === "number" && Number.isFinite(msg.warmupCooldownSeconds)) {
+          const clampedCooldown = normalizeWarmupCooldownSeconds(msg.warmupCooldownSeconds, 5);
+          await cfg.update(
+            "warmupCooldownSeconds",
+            clampedCooldown,
             vscode.ConfigurationTarget.Global
           );
         }

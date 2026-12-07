@@ -530,9 +530,82 @@ export function computeNextQuotaRefreshDelayMs(params: {
   return Math.max(5_000, Math.round(remaining * jf));
 }
 
+const RESTRICTED_ERROR_TEXT_RE =
+  /validation_required|verify your account|not eligible for antigravity|violation of terms of service|service has been disabled|submit an appeal|tos_violation|403\s*forbidden|403\s*tos|permission_denied|permissiondenied|http\s*403|账号已被停用|安全验证|账号无权限|账号受限|违反服务条款/i;
+
+const TOS_DISABLED_REASON_RE =
+  /violation of terms of service|service has been disabled|submit an appeal|tos_violation|403\s*tos|账号已被停用|违反服务条款/i;
+
+export function isRestrictedErrorText(text?: string): boolean {
+  const s = String(text || "").trim();
+  return s.length > 0 && RESTRICTED_ERROR_TEXT_RE.test(s);
+}
+
+export function isTosDisabledReasonText(text?: string): boolean {
+  const s = String(text || "").trim();
+  return s.length > 0 && TOS_DISABLED_REASON_RE.test(s);
+}
+
+export function isAccountRestrictedRecord(
+  account:
+    | {
+        isForbidden?: boolean;
+        forbiddenReason?: string;
+        quotaError?: string;
+      }
+    | null
+    | undefined
+): boolean {
+  if (!account) return false;
+  return (
+    Boolean(account.isForbidden) ||
+    isRestrictedErrorText(account.forbiddenReason) ||
+    isRestrictedErrorText(account.quotaError)
+  );
+}
+
+export function filterAccountsForBatchRefresh<
+  T extends {
+    isDisabled?: boolean;
+    isForbidden?: boolean;
+    forbiddenReason?: string;
+    quotaError?: string;
+  }
+>(accounts: ReadonlyArray<T>): {
+  eligible: T[];
+  skippedRestricted: T[];
+  skippedDisabled: T[];
+} {
+  const eligible: T[] = [];
+  const skippedRestricted: T[] = [];
+  const skippedDisabled: T[] = [];
+  for (const acc of accounts) {
+    if (acc.isDisabled) {
+      skippedDisabled.push(acc);
+    } else if (isAccountRestrictedRecord(acc)) {
+      skippedRestricted.push(acc);
+    } else {
+      eligible.push(acc);
+    }
+  }
+  return { eligible, skippedRestricted, skippedDisabled };
+}
+
+export function resolveQuotaRefreshPacing(
+  trigger: "manual" | "background" | "post-import"
+): { concurrency: number; delayBetweenAccountsMs: number } {
+  if (trigger === "background") {
+    return { concurrency: 1, delayBetweenAccountsMs: 400 };
+  }
+  return { concurrency: 2, delayBetweenAccountsMs: 200 };
+}
+
 export function hasStaleOrExpiredAccountQuota(
   accounts: ReadonlyArray<{
     isDisabled?: boolean;
+    isForbidden?: boolean;
+    forbiddenReason?: string;
+    quotaError?: string;
     quotaUpdatedAt?: number;
     quotaGroups?: QuotaGroupSummary[];
   }>,
@@ -540,7 +613,7 @@ export function hasStaleOrExpiredAccountQuota(
   maxAgeMs: number
 ): boolean {
   for (const acc of accounts) {
-    if (acc.isDisabled) continue;
+    if (acc.isDisabled || isAccountRestrictedRecord(acc)) continue;
     const updatedAt = acc.quotaUpdatedAt ?? 0;
     if (!updatedAt || updatedAt <= 0 || nowMs - updatedAt >= maxAgeMs) {
       return true;
@@ -928,12 +1001,16 @@ export async function fetchAccountQuotaRemote(
       allowedTiers,
       ineligibleTiers
     });
+    const restricted = modelsRes.status === 403 || Boolean(ineligibleReason);
     return {
       tier,
       projectId,
       argonSupported: false,
-      isForbidden: modelsRes.status === 403,
-      forbiddenReason: modelsRes.status === 403 ? "403 Forbidden" : "quota_fetch_failed",
+      isForbidden: restricted,
+      forbiddenReason:
+        modelsRes.status === 403
+          ? (ineligibleReason || "403 Forbidden")
+          : (ineligibleReason || "quota_fetch_failed"),
       ineligibleReason,
       quotaGroups: [],
       models: [],
@@ -972,7 +1049,8 @@ export async function fetchAccountQuotaRemote(
     tier,
     projectId,
     argonSupported,
-    isForbidden: false,
+    isForbidden: Boolean(ineligibleReason),
+    ...(ineligibleReason ? { forbiddenReason: ineligibleReason } : {}),
     ineligibleReason,
     quotaGroups: enrichedGroups,
     models: parsedModels.models,

@@ -892,6 +892,47 @@ export function isAccountRestrictionErrorMessage(message: string): {
   return { restricted: false };
 }
 
+export function normalizeWarmupCooldownSeconds(raw: unknown, fallback = 5): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return Math.max(0, Math.min(120, Math.round(raw)));
+  }
+  return fallback;
+}
+
+export async function waitCancellableWarmupCooldown(params: {
+  cooldownSeconds: number;
+  shouldCancel: () => boolean;
+  onTick?: (remainingSeconds: number) => void;
+  sleep?: (ms: number) => Promise<void>;
+  stepMs?: number;
+}): Promise<{ waitedMs: number; cancelled: boolean }> {
+  const totalMs = Math.max(0, Math.round((params.cooldownSeconds || 0) * 1000));
+  if (totalMs <= 0) {
+    return { waitedMs: 0, cancelled: params.shouldCancel() };
+  }
+  const sleep = params.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const stepMs = Math.max(20, Math.min(250, params.stepMs ?? 250));
+  let waitedMs = 0;
+  let lastNotifiedSec = -1;
+
+  while (waitedMs < totalMs) {
+    if (params.shouldCancel()) {
+      return { waitedMs, cancelled: true };
+    }
+    const remainingMs = totalMs - waitedMs;
+    const remSec = Math.max(1, Math.ceil(remainingMs / 1000));
+    if (remSec !== lastNotifiedSec) {
+      lastNotifiedSec = remSec;
+      params.onTick?.(remSec);
+    }
+    const chunkMs = Math.min(stepMs, remainingMs);
+    await sleep(chunkMs);
+    waitedMs += chunkMs;
+  }
+
+  return { waitedMs, cancelled: params.shouldCancel() };
+}
+
 export function planAccountWarmupModels(params: {
   clientModelConfigs: LsClientModelConfigItem[];
   storedAccount?: StoredAccountRecord;

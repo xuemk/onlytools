@@ -628,6 +628,7 @@ export interface SidebarViewState {
   refreshingAccountIds?: string[];
   backgroundRefreshEnabled?: boolean;
   backgroundRefreshIntervalMinutes?: number;
+  warmupCooldownSeconds?: number;
   warmupProgress?: BatchWarmupProgress | null;
   autoSwitchEnabled: boolean;
   autoSwitchThresholdPercent: number;

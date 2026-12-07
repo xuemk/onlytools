@@ -176,10 +176,17 @@
         },
         "onlytools.backgroundRefreshIntervalMinutes": {
           "type": "number",
-          "default": 5,
+          "default": 15,
           "minimum": 1,
           "maximum": 1440,
           "description": "%config.backgroundRefreshIntervalMinutes%"
+        },
+        "onlytools.warmupCooldownSeconds": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "maximum": 120,
+          "description": "%config.warmupCooldownSeconds%"
         },
         "onlytools.autoSwitchEnabled": {
           "type": "boolean",
